@@ -68,6 +68,11 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
             Image.gz-dtb 2>&1 | tee build.log
 
+      - name: Show first compile errors
+        if: failure()
+        run: |
+          grep -n -m 8 -B3 -A8 -E "error:|Error [0-9]|undefined reference|No such file" build.log || tail -n 60 build.log
+
       - name: Package AnyKernel3 zip
         run: |
           test -f out/arch/arm64/boot/Image.gz-dtb
