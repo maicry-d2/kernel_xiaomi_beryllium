@@ -14,7 +14,16 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
-          submodules: recursive
+          submodules: false
+
+      - name: Get KernelSU source
+        run: |
+          # Commit KernelSU yang dipin repo (e953807) sudah hilang dari upstream,
+          # jadi pakai commit terdekat (9 Okt 2026) yang punya hook API yang sama.
+          rm -rf KernelSU
+          git clone https://github.com/Baka-SU/BakaSU.git KernelSU
+          git -C KernelSU checkout 969de3d0ce65d2d75e5a2f6c548d9e14817ef459
+          ls KernelSU/kernel | head -5
 
       - name: Check uploaded files
         run: |
@@ -82,3 +91,4 @@ jobs:
           name: build-log
           path: build.log
           if-no-files-found: ignore
+          
