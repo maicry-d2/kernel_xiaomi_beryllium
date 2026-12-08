@@ -1,0 +1,821 @@
+diff --git a/arch/arm64/configs/vendor/xiaomi/beryllium.config b/arch/arm64/configs/vendor/xiaomi/beryllium.config
+index b7e76a9d9..d7728b30e 100644
+--- a/arch/arm64/configs/vendor/xiaomi/beryllium.config
++++ b/arch/arm64/configs/vendor/xiaomi/beryllium.config
+@@ -17,3 +17,12 @@ CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
+ 
+ # Power Optimization & Battery Saver
+ CONFIG_BATTERY_SAVER=y
++
++# NoGravityKernel features ported
++CONFIG_CPU_INPUT_BOOST=y
++CONFIG_INPUT_BOOST_DURATION_MS=64
++CONFIG_INPUT_BOOST_FREQ_LP=748800
++CONFIG_INPUT_BOOST_FREQ_PERF=1056000
++CONFIG_REMOVE_INPUT_BOOST_FREQ_LP=300000
++CONFIG_REMOVE_INPUT_BOOST_FREQ_PERF=825600
++CONFIG_BOEFFLA_WL_BLOCKER=y
+diff --git a/drivers/base/power/Makefile b/drivers/base/power/Makefile
+index ec5bb190b..c10751233 100644
+--- a/drivers/base/power/Makefile
++++ b/drivers/base/power/Makefile
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_PM)	+= sysfs.o generic_ops.o common.o qos.o runtime.o wakeirq.o
+ obj-$(CONFIG_PM_SLEEP)	+= main.o wakeup.o wakeup_stats.o
++obj-$(CONFIG_BOEFFLA_WL_BLOCKER)	+= boeffla_wl_blocker.o
+ obj-$(CONFIG_PM_TRACE_RTC)	+= trace.o
+ obj-$(CONFIG_PM_GENERIC_DOMAINS)	+=  domain.o domain_governor.o
+ obj-$(CONFIG_HAVE_CLK)	+= clock_ops.o
+diff --git a/drivers/base/power/boeffla_wl_blocker.c b/drivers/base/power/boeffla_wl_blocker.c
+new file mode 100644
+index 000000000..e9c93ce97
+--- /dev/null
++++ b/drivers/base/power/boeffla_wl_blocker.c
+@@ -0,0 +1,236 @@
++/*
++ * Author: andip71, 01.09.2017
++ *
++ * Version 1.1.0
++ *
++ * This software is licensed under the terms of the GNU General Public
++ * License version 2, as published by the Free Software Foundation, and
++ * may be copied, distributed, and modified under those terms.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ */
++
++/*
++ * Change log:
++ *
++ * 1.1.0 (01.09.2017)
++ *   - By default, the following wakelocks are blocked in an own list
++ *     qcom_rx_wakelock, wlan, wlan_wow_wl, wlan_extscan_wl, NETLINK
++ *
++ * 1.0.1 (29.08.2017)
++ *   - Add killing wakelock when currently active
++ *
++ * 1.0.0 (28.08.2017)
++ *   - Initial version
++ *
++ */
++
++#include <linux/module.h>
++#include <linux/kobject.h>
++#include <linux/sysfs.h>
++#include <linux/device.h>
++#include <linux/miscdevice.h>
++#include <linux/printk.h>
++#include "boeffla_wl_blocker.h"
++
++
++/*****************************************/
++// Variables
++/*****************************************/
++
++char list_wl[LENGTH_LIST_WL] = {0};
++char list_wl_default[LENGTH_LIST_WL_DEFAULT] = {0};
++
++extern char list_wl_search[LENGTH_LIST_WL_SEARCH];
++extern bool wl_blocker_active;
++extern bool wl_blocker_debug;
++
++
++/*****************************************/
++// internal functions
++/*****************************************/
++
++static void build_search_string(char *list1, char *list2)
++{
++	// store wakelock list and search string (with semicolons added at start and end)
++	sprintf(list_wl_search, ";%s;%s;", list1, list2);
++
++	// set flag if wakelock blocker should be active (for performance reasons)
++	if (strlen(list_wl_search) > 5)
++		wl_blocker_active = true;
++	else
++		wl_blocker_active = false;
++}
++
++
++/*****************************************/
++// sysfs interface functions
++/*****************************************/
++
++// show list of user configured wakelocks
++static ssize_t wakelock_blocker_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	// return list of wakelocks to be blocked
++	return sprintf(buf, "%s\n", list_wl);
++}
++
++
++// store list of user configured wakelocks
++static ssize_t wakelock_blocker_store(struct device * dev, struct device_attribute *attr,
++			     const char * buf, size_t n)
++{
++	int len = n;
++
++	// check if string is too long to be stored
++	if (len > LENGTH_LIST_WL)
++		return -EINVAL;
++
++	// store user configured wakelock list and rebuild search string
++	sscanf(buf, "%s", list_wl);
++	build_search_string(list_wl_default, list_wl);
++
++	return n;
++}
++
++
++// show list of default, predefined wakelocks
++static ssize_t wakelock_blocker_default_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	// return list of wakelocks to be blocked
++	return sprintf(buf, "%s\n", list_wl_default);
++}
++
++
++// store list of default, predefined wakelocks
++static ssize_t wakelock_blocker_default_store(struct device * dev, struct device_attribute *attr,
++			     const char * buf, size_t n)
++{
++	int len = n;
++
++	// check if string is too long to be stored
++	if (len > LENGTH_LIST_WL_DEFAULT)
++		return -EINVAL;
++
++	// store default, predefined wakelock list and rebuild search string
++	sscanf(buf, "%s", list_wl_default);
++	build_search_string(list_wl_default, list_wl);
++
++	return n;
++}
++
++
++// show debug information of driver internals
++static ssize_t debug_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	// return current debug status
++	return sprintf(buf, "Debug status: %d\n\nUser list: %s\nDefault list: %s\nSearch list: %s\nActive: %d\n",
++					wl_blocker_debug, list_wl, list_wl_default, list_wl_search, wl_blocker_active);
++}
++
++
++// store debug mode on/off (1/0)
++static ssize_t debug_store(struct device *dev, struct device_attribute *attr,
++						const char *buf, size_t count)
++{
++	unsigned int ret = -EINVAL;
++	unsigned int val;
++
++	// check data and store if valid
++	ret = sscanf(buf, "%d", &val);
++
++	if (ret != 1)
++		return -EINVAL;
++
++	if (val == 1)
++		wl_blocker_debug = true;
++	else
++		wl_blocker_debug = false;
++
++	return count;
++}
++
++
++static ssize_t version_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	// return version information
++	return sprintf(buf, "%s\n", BOEFFLA_WL_BLOCKER_VERSION);
++}
++
++
++
++/*****************************************/
++// Initialize sysfs objects
++/*****************************************/
++
++// define objects
++static DEVICE_ATTR(wakelock_blocker, 0644, wakelock_blocker_show, wakelock_blocker_store);
++static DEVICE_ATTR(wakelock_blocker_default, 0644, wakelock_blocker_default_show, wakelock_blocker_default_store);
++static DEVICE_ATTR(debug, 0664, debug_show, debug_store);
++static DEVICE_ATTR(version, 0664, version_show, NULL);
++
++// define attributes
++static struct attribute *boeffla_wl_blocker_attributes[] = {
++	&dev_attr_wakelock_blocker.attr,
++	&dev_attr_wakelock_blocker_default.attr,
++	&dev_attr_debug.attr,
++	&dev_attr_version.attr,
++	NULL
++};
++
++// define attribute group
++static struct attribute_group boeffla_wl_blocker_control_group = {
++	.attrs = boeffla_wl_blocker_attributes,
++};
++
++// define control device
++static struct miscdevice boeffla_wl_blocker_control_device = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "boeffla_wakelock_blocker",
++};
++
++
++/*****************************************/
++// Driver init and exit functions
++/*****************************************/
++
++static int boeffla_wl_blocker_init(void)
++{
++	// register boeffla wakelock blocker control device
++	misc_register(&boeffla_wl_blocker_control_device);
++	if (sysfs_create_group(&boeffla_wl_blocker_control_device.this_device->kobj,
++				&boeffla_wl_blocker_control_group) < 0) {
++		printk("Boeffla WL blocker: failed to create sys fs object.\n");
++		return 0;
++	}
++
++	// initialize default list
++	sprintf(list_wl_default, "%s", LIST_WL_DEFAULT);
++	build_search_string(list_wl_default, list_wl);
++
++	// Print debug info
++	printk("Boeffla WL blocker: driver version %s started\n", BOEFFLA_WL_BLOCKER_VERSION);
++
++	return 0;
++}
++
++
++static void boeffla_wl_blocker_exit(void)
++{
++	// remove boeffla wakelock blocker control device
++	sysfs_remove_group(&boeffla_wl_blocker_control_device.this_device->kobj,
++                           &boeffla_wl_blocker_control_group);
++
++	// Print debug info
++	printk("Boeffla WL blocker: driver stopped\n");
++}
++
++
++/* define driver entry points */
++module_init(boeffla_wl_blocker_init);
++module_exit(boeffla_wl_blocker_exit);
+diff --git a/drivers/base/power/boeffla_wl_blocker.h b/drivers/base/power/boeffla_wl_blocker.h
+new file mode 100644
+index 000000000..f7a8d2548
+--- /dev/null
++++ b/drivers/base/power/boeffla_wl_blocker.h
+@@ -0,0 +1,23 @@
++/*
++ * Author: andip71, 01.09.2017
++ *
++ * Version 1.1.0
++ *
++ * This software is licensed under the terms of the GNU General Public
++ * License version 2, as published by the Free Software Foundation, and
++ * may be copied, distributed, and modified under those terms.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ */
++
++#define BOEFFLA_WL_BLOCKER_VERSION	"1.1.0"
++
++#define LIST_WL_DEFAULT				""
++
++#define LENGTH_LIST_WL				1024
++#define LENGTH_LIST_WL_DEFAULT		114
++#define LENGTH_LIST_WL_SEARCH		LENGTH_LIST_WL + LENGTH_LIST_WL_DEFAULT + 5
+diff --git a/drivers/base/power/wakeup.c b/drivers/base/power/wakeup.c
+index f72608d1b..8101b37ea 100644
+--- a/drivers/base/power/wakeup.c
++++ b/drivers/base/power/wakeup.c
+@@ -25,6 +25,16 @@
+ 
+ #include "power.h"
+ 
++#ifdef CONFIG_BOEFFLA_WL_BLOCKER
++#include "boeffla_wl_blocker.h"
++
++char list_wl_search[LENGTH_LIST_WL_SEARCH] = {0};
++bool wl_blocker_active = false;
++bool wl_blocker_debug = false;
++
++static void wakeup_source_deactivate(struct wakeup_source *ws);
++#endif
++
+ #ifndef CONFIG_SUSPEND
+ suspend_state_t pm_suspend_target_state;
+ #define pm_suspend_target_state	(PM_SUSPEND_ON)
+@@ -557,6 +567,48 @@ static void wakeup_source_activate(struct wakeup_source *ws)
+ 	trace_wakeup_source_activate(ws->name, cec);
+ }
+ 
++#ifdef CONFIG_BOEFFLA_WL_BLOCKER
++/* Check if a wakelock is on the wakelock blocker list */
++static bool check_for_block(struct wakeup_source *ws)
++{
++	char wakelock_name[52] = {0};
++	int length;
++
++	if (!ws || !ws->name)
++		return false;
++
++	if (wl_blocker_debug)
++		printk("Boeffla WL blocker: %s requested\n", ws->name);
++
++	/* no list of wakelocks to block: nothing to check */
++	if (!wl_blocker_active)
++		return false;
++
++	/* wake lock names handled have maximum length=50 and minimum=1 */
++	length = strlen(ws->name);
++	if ((length > 50) || (length < 1))
++		return false;
++
++	sprintf(wakelock_name, ";%s;", ws->name);
++
++	if (strstr(list_wl_search, wakelock_name) == NULL)
++		return false;
++
++	if (wl_blocker_debug)
++		printk("Boeffla WL blocker: %s blocked\n", ws->name);
++
++	/* if it is currently active, deactivate it immediately */
++	if (ws->active) {
++		wakeup_source_deactivate(ws);
++
++		if (wl_blocker_debug)
++			printk("Boeffla WL blocker: %s killed\n", ws->name);
++	}
++
++	return true;
++}
++#endif
++
+ /**
+  * wakeup_source_report_event - Report wakeup event using the given source.
+  * @ws: Wakeup source to report the event for.
+@@ -564,6 +616,11 @@ static void wakeup_source_activate(struct wakeup_source *ws)
+  */
+ static void wakeup_source_report_event(struct wakeup_source *ws, bool hard)
+ {
++#ifdef CONFIG_BOEFFLA_WL_BLOCKER
++	/* blocked wakelocks neither count as events nor wake the system */
++	if (check_for_block(ws))
++		return;
++#endif
+ 	ws->event_count++;
+ 	/* This is racy, but the counter is approximate anyway. */
+ 	if (events_check_enabled)
+@@ -862,7 +919,10 @@ void pm_print_active_wakeup_sources(void)
+ 	list_for_each_entry_rcu(ws, &wakeup_sources, entry) {
+ 		if (ws->active) {
+ 			pr_debug("active wakeup source: %s\n", ws->name);
+-			active = 1;
++#ifdef CONFIG_BOEFFLA_WL_BLOCKER
++			if (!check_for_block(ws))
++#endif
++				active = 1;
+ 		} else if (!active &&
+ 			   (!last_activity_ws ||
+ 			    ktime_to_ns(ws->last_time) >
+diff --git a/drivers/cpufreq/Kconfig b/drivers/cpufreq/Kconfig
+index d49ac2073..3cb8c5e60 100644
+--- a/drivers/cpufreq/Kconfig
++++ b/drivers/cpufreq/Kconfig
+@@ -220,6 +220,51 @@ config CPU_FREQ_GOV_SCHEDUTIL
+ 
+ 	  If in doubt, say N.
+ 
++config CPU_INPUT_BOOST
++	bool "CPU Input Boost"
++	depends on CPU_FREQ
++	help
++	  Temporarily raises the minimum CPU frequency on touchscreen,
++	  touchpad and key input. The boost never lowers a minimum frequency
++	  set through scaling_min_freq and is capped at scaling_max_freq.
++	  Tunables are exposed in /sys/module/cpu_input_boost/parameters/.
++
++if CPU_INPUT_BOOST
++
++config INPUT_BOOST_DURATION_MS
++	int "Input boost duration"
++	default "64"
++	help
++	  Input boost duration in milliseconds.
++
++config INPUT_BOOST_FREQ_LP
++	int "Low-power cluster boost freq"
++	default "0"
++	help
++	  Input boost frequency (kHz) for the low-power CPU cluster.
++
++config INPUT_BOOST_FREQ_PERF
++	int "Performance cluster boost freq"
++	default "0"
++	help
++	  Input boost frequency (kHz) for the performance CPU cluster.
++
++config REMOVE_INPUT_BOOST_FREQ_LP
++	int "Low-power cluster minimum frequency floor"
++	default "0"
++	help
++	  Minimum frequency floor (kHz) for the low-power cluster while no
++	  boost is active. 0 means no floor.
++
++config REMOVE_INPUT_BOOST_FREQ_PERF
++	int "Performance cluster minimum frequency floor"
++	default "0"
++	help
++	  Minimum frequency floor (kHz) for the performance cluster while no
++	  boost is active. 0 means no floor.
++
++endif
++
+ comment "CPU frequency scaling drivers"
+ 
+ config CPUFREQ_DT
+diff --git a/drivers/cpufreq/Makefile b/drivers/cpufreq/Makefile
+index 9dfd353f0..0e9c9b289 100644
+--- a/drivers/cpufreq/Makefile
++++ b/drivers/cpufreq/Makefile
+@@ -17,6 +17,7 @@ obj-$(CONFIG_CPU_FREQ_GOV_CONSERVATIVE)	+= cpufreq_conservative.o
+ obj-$(CONFIG_CPU_FREQ_GOV_COMMON)		+= cpufreq_governor.o
+ obj-$(CONFIG_CPU_FREQ_GOV_ATTR_SET)	+= cpufreq_governor_attr_set.o
+ obj-$(CONFIG_CPU_BOOST)			+= cpu-boost.o
++obj-$(CONFIG_CPU_INPUT_BOOST)		+= cpu_input_boost.o
+ 
+ obj-$(CONFIG_CPUFREQ_DT)		+= cpufreq-dt.o
+ obj-$(CONFIG_CPUFREQ_DT_PLATDEV)	+= cpufreq-dt-platdev.o
+diff --git a/drivers/cpufreq/cpu_input_boost.c b/drivers/cpufreq/cpu_input_boost.c
+new file mode 100644
+index 000000000..47dba9338
+--- /dev/null
++++ b/drivers/cpufreq/cpu_input_boost.c
+@@ -0,0 +1,331 @@
++/*
++ * Copyright (C) 2018, Sultan Alsawaf <sultanxda@gmail.com>
++ *
++ * Adapted for the BakaSU beryllium tree (ported from NoGravityKernel):
++ *  - cluster detection by CPU number (SDM845: CPU0-3 little, CPU4-7 big)
++ *    instead of cpu_lp_mask/cpu_perf_mask, which this tree does not have
++ *  - no framebuffer notifier (no display notifier is delivered in this
++ *    tree); input events only happen while the screen is on anyway
++ *  - never lowers a minimum frequency set through scaling_min_freq, so
++ *    manual limits (e.g. from a kernel manager) keep working
++ *  - the boost duration module parameter is actually honoured
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 and
++ * only version 2 as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ */
++
++#define pr_fmt(fmt) "cpu_input_boost: " fmt
++
++#include <linux/cpu.h>
++#include <linux/cpufreq.h>
++#include <linux/kthread.h>
++#include <linux/input.h>
++#include <linux/moduleparam.h>
++#include <linux/sched.h>
++#include <linux/sched/prio.h>
++#include <linux/slab.h>
++#include <linux/version.h>
++
++/* The sched_param struct is located elsewhere in newer kernels */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 10, 0)
++#include <uapi/linux/sched/types.h>
++#endif
++
++/* SDM845: CPU0-3 are the little (LP) cluster, CPU4-7 the big (perf) cluster */
++#define LP_CLUSTER_NR_CPUS	4
++
++static unsigned int input_boost_freq_lp = CONFIG_INPUT_BOOST_FREQ_LP;
++static unsigned int input_boost_freq_hp = CONFIG_INPUT_BOOST_FREQ_PERF;
++static unsigned short input_boost_duration = CONFIG_INPUT_BOOST_DURATION_MS;
++
++/* Floor applied to policy->min while no boost is active (0 = no floor) */
++static unsigned int remove_input_boost_freq_lp = CONFIG_REMOVE_INPUT_BOOST_FREQ_LP;
++static unsigned int remove_input_boost_freq_perf = CONFIG_REMOVE_INPUT_BOOST_FREQ_PERF;
++
++module_param(input_boost_freq_lp, uint, 0644);
++module_param(input_boost_freq_hp, uint, 0644);
++module_param(input_boost_duration, ushort, 0644);
++module_param(remove_input_boost_freq_lp, uint, 0644);
++module_param(remove_input_boost_freq_perf, uint, 0644);
++
++/* Available bits for boost state */
++#define INPUT_BOOST		BIT(0)
++
++struct boost_drv {
++	struct delayed_work input_unboost;
++	struct notifier_block cpu_notif;
++	wait_queue_head_t boost_waitq;
++	atomic_t state;
++};
++
++static inline bool is_lp_cpu(unsigned int cpu)
++{
++	return cpu < LP_CLUSTER_NR_CPUS;
++}
++
++static u32 get_input_boost_freq(struct cpufreq_policy *policy)
++{
++	u32 freq;
++
++	if (is_lp_cpu(policy->cpu))
++		freq = input_boost_freq_lp;
++	else
++		freq = input_boost_freq_hp;
++
++	return min(freq, policy->max);
++}
++
++static u32 get_floor_freq(struct cpufreq_policy *policy)
++{
++	u32 freq;
++
++	if (is_lp_cpu(policy->cpu))
++		freq = remove_input_boost_freq_lp;
++	else
++		freq = remove_input_boost_freq_perf;
++
++	return min(freq, policy->max);
++}
++
++static u32 get_boost_state(struct boost_drv *b)
++{
++	return atomic_read(&b->state);
++}
++
++static void set_boost_bit(struct boost_drv *b, u32 state)
++{
++	atomic_or(state, &b->state);
++}
++
++static void clear_boost_bit(struct boost_drv *b, u32 state)
++{
++	atomic_andnot(state, &b->state);
++}
++
++static void update_online_cpu_policy(void)
++{
++	bool lp_done = false, perf_done = false;
++	unsigned int cpu;
++
++	/* Only one CPU from each cluster needs to be updated */
++	get_online_cpus();
++	for_each_online_cpu(cpu) {
++		if (is_lp_cpu(cpu)) {
++			if (lp_done)
++				continue;
++			lp_done = true;
++		} else {
++			if (perf_done)
++				continue;
++			perf_done = true;
++		}
++		cpufreq_update_policy(cpu);
++	}
++	put_online_cpus();
++}
++
++static void __cpu_input_boost_kick(struct boost_drv *b)
++{
++	unsigned int duration = input_boost_duration;
++
++	if (!duration)
++		return;
++
++	set_boost_bit(b, INPUT_BOOST);
++	wake_up(&b->boost_waitq);
++	mod_delayed_work(system_unbound_wq, &b->input_unboost,
++			 msecs_to_jiffies(duration));
++}
++
++static void input_unboost_worker(struct work_struct *work)
++{
++	struct boost_drv *b =
++		container_of(to_delayed_work(work), typeof(*b), input_unboost);
++
++	clear_boost_bit(b, INPUT_BOOST);
++	wake_up(&b->boost_waitq);
++}
++
++static int cpu_boost_thread(void *data)
++{
++	static const struct sched_param sched_max_rt_prio = {
++		.sched_priority = MAX_RT_PRIO - 1
++	};
++	struct boost_drv *b = data;
++	u32 old_state = 0;
++
++	sched_setscheduler_nocheck(current, SCHED_FIFO, &sched_max_rt_prio);
++
++	while (!kthread_should_stop()) {
++		u32 curr_state = 0;
++
++		wait_event_interruptible(b->boost_waitq,
++			(curr_state = get_boost_state(b)) != old_state ||
++			kthread_should_stop());
++
++		old_state = curr_state;
++		update_online_cpu_policy();
++	}
++
++	return 0;
++}
++
++static int cpu_notifier_cb(struct notifier_block *nb,
++	unsigned long action, void *data)
++{
++	struct boost_drv *b = container_of(nb, typeof(*b), cpu_notif);
++	struct cpufreq_policy *policy = data;
++	u32 freq;
++
++	if (action != CPUFREQ_ADJUST)
++		return NOTIFY_OK;
++
++	/*
++	 * Only ever raise policy->min, never lower it, so that a minimum set
++	 * by the user (scaling_min_freq) or by thermal limits is preserved.
++	 * The boost frequency is capped at policy->max.
++	 */
++	if (get_boost_state(b) & INPUT_BOOST)
++		freq = get_input_boost_freq(policy);
++	else
++		freq = get_floor_freq(policy);
++
++	if (freq > policy->min)
++		policy->min = freq;
++
++	return NOTIFY_OK;
++}
++
++static void cpu_input_boost_input_event(struct input_handle *handle,
++	unsigned int type, unsigned int code, int value)
++{
++	struct boost_drv *b = handle->handler->private;
++
++	__cpu_input_boost_kick(b);
++}
++
++static int cpu_input_boost_input_connect(struct input_handler *handler,
++	struct input_dev *dev, const struct input_device_id *id)
++{
++	struct input_handle *handle;
++	int ret;
++
++	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
++	if (!handle)
++		return -ENOMEM;
++
++	handle->dev = dev;
++	handle->handler = handler;
++	handle->name = "cpu_input_boost_handle";
++
++	ret = input_register_handle(handle);
++	if (ret)
++		goto free_handle;
++
++	ret = input_open_device(handle);
++	if (ret)
++		goto unregister_handle;
++
++	return 0;
++
++unregister_handle:
++	input_unregister_handle(handle);
++free_handle:
++	kfree(handle);
++	return ret;
++}
++
++static void cpu_input_boost_input_disconnect(struct input_handle *handle)
++{
++	input_close_device(handle);
++	input_unregister_handle(handle);
++	kfree(handle);
++}
++
++static const struct input_device_id cpu_input_boost_ids[] = {
++	/* Multi-touch touchscreen */
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
++			INPUT_DEVICE_ID_MATCH_ABSBIT,
++		.evbit = { BIT_MASK(EV_ABS) },
++		.absbit = { [BIT_WORD(ABS_MT_POSITION_X)] =
++			BIT_MASK(ABS_MT_POSITION_X) |
++			BIT_MASK(ABS_MT_POSITION_Y) },
++	},
++	/* Touchpad */
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_KEYBIT |
++			INPUT_DEVICE_ID_MATCH_ABSBIT,
++		.keybit = { [BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH) },
++		.absbit = { [BIT_WORD(ABS_X)] =
++			BIT_MASK(ABS_X) | BIT_MASK(ABS_Y) },
++	},
++	/* Keypad */
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT,
++		.evbit = { BIT_MASK(EV_KEY) },
++	},
++	{ }
++};
++
++static struct input_handler cpu_input_boost_input_handler = {
++	.event		= cpu_input_boost_input_event,
++	.connect	= cpu_input_boost_input_connect,
++	.disconnect	= cpu_input_boost_input_disconnect,
++	.name		= "cpu_input_boost_handler",
++	.id_table	= cpu_input_boost_ids
++};
++
++static int __init cpu_input_boost_init(void)
++{
++	struct task_struct *boost_thread;
++	struct boost_drv *b;
++	int ret;
++
++	b = kzalloc(sizeof(*b), GFP_KERNEL);
++	if (!b)
++		return -ENOMEM;
++
++	INIT_DELAYED_WORK(&b->input_unboost, input_unboost_worker);
++	init_waitqueue_head(&b->boost_waitq);
++	atomic_set(&b->state, 0);
++
++	b->cpu_notif.notifier_call = cpu_notifier_cb;
++	ret = cpufreq_register_notifier(&b->cpu_notif, CPUFREQ_POLICY_NOTIFIER);
++	if (ret) {
++		pr_err("Failed to register cpufreq notifier, err: %d\n", ret);
++		goto free_b;
++	}
++
++	cpu_input_boost_input_handler.private = b;
++	ret = input_register_handler(&cpu_input_boost_input_handler);
++	if (ret) {
++		pr_err("Failed to register input handler, err: %d\n", ret);
++		goto unregister_cpu_notif;
++	}
++
++	boost_thread = kthread_run(cpu_boost_thread, b, "cpu_boostd");
++	if (IS_ERR(boost_thread)) {
++		pr_err("Failed to start CPU boost thread, err: %ld\n",
++		       PTR_ERR(boost_thread));
++		ret = PTR_ERR(boost_thread);
++		goto unregister_handler;
++	}
++
++	return 0;
++
++unregister_handler:
++	input_unregister_handler(&cpu_input_boost_input_handler);
++unregister_cpu_notif:
++	cpufreq_unregister_notifier(&b->cpu_notif, CPUFREQ_POLICY_NOTIFIER);
++free_b:
++	kfree(b);
++	return ret;
++}
++late_initcall(cpu_input_boost_init);
+diff --git a/kernel/power/Kconfig b/kernel/power/Kconfig
+index 22a1035b4..3fae4cea7 100644
+--- a/kernel/power/Kconfig
++++ b/kernel/power/Kconfig
+@@ -299,6 +299,17 @@ config PM_GENERIC_DOMAINS_OF
+ config CPU_PM
+ 	bool
+ 
++config BOEFFLA_WL_BLOCKER
++	bool "Boeffla generic wakelock blocker driver"
++	depends on PM_SLEEP
++	default n
++	help
++	  Allows blocking selected wakelocks by name at runtime via
++	  /sys/devices/virtual/misc/boeffla_wakelock_blocker/. The default
++	  block list is empty, so nothing is blocked until a list is written.
++
++	  If in doubt, say N.
++
+ config ENERGY_MODEL
+ 	bool "Energy Model for CPUs"
+ 	depends on SMP
