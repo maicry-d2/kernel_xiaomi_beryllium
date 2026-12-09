@@ -51,14 +51,14 @@ jobs:
           clang --version | head -1
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang \
             CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-            vendor/sdm845-perf_defconfig vendor/xiaomi/beryllium.config
+            vendor/sdm845-perf_defconfig vendor/xiaomi/sdm845-common.config vendor/xiaomi/beryllium.config
           # Battery saver bawaan BakaSU membatasi CPU (1.21/1.57 GHz); matikan
           # supaya frekuensi bisa diatur manual lewat kernel manager.
           scripts/config --file out/.config --disable BATTERY_SAVER
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang \
             CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
             olddefconfig
-          grep -E "CONFIG_(CPU_INPUT_BOOST|BOEFFLA_WL_BLOCKER|BATTERY_SAVER|EROFS_FS|KSU)=" out/.config || true
+          grep -E "CONFIG_(CPU_INPUT_BOOST|BOEFFLA_WL_BLOCKER|BATTERY_SAVER|EROFS_FS|KSU|MFD_SPK_ID|MACH_XIAOMI_E10)=" out/.config || true
 
       - name: Build kernel
         run: |
