@@ -1,8 +1,8 @@
 diff --git a/arch/arm64/configs/vendor/xiaomi/beryllium.config b/arch/arm64/configs/vendor/xiaomi/beryllium.config
-index b7e76a9d9..8a44cdd04 100644
+index b7e76a9d9..b62fd514e 100644
 --- a/arch/arm64/configs/vendor/xiaomi/beryllium.config
 +++ b/arch/arm64/configs/vendor/xiaomi/beryllium.config
-@@ -17,3 +17,34 @@ CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
+@@ -17,3 +17,38 @@ CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
  
  # Power Optimization & Battery Saver
  CONFIG_BATTERY_SAVER=y
@@ -19,10 +19,14 @@ index b7e76a9d9..8a44cdd04 100644
 +# walt governor (selectable, schedutil stays default)
 +CONFIG_CPU_FREQ_GOV_WALT=y
 +
-+# BBR v1 (selectable, default stays cubic)
++# BBR v1, set as the default congestion control
 +CONFIG_TCP_CONG_ADVANCED=y
 +CONFIG_TCP_CONG_BBR=y
 +CONFIG_NET_SCH_FQ=y
++CONFIG_DEFAULT_BBR=y
++# CONFIG_DEFAULT_CUBIC is not set
++# CONFIG_DEFAULT_RENO is not set
++CONFIG_DEFAULT_TCP_CONG="bbr"
 +# CONFIG_TCP_CONG_BIC is not set
 +# CONFIG_TCP_CONG_WESTWOOD is not set
 +# CONFIG_TCP_CONG_HTCP is not set
