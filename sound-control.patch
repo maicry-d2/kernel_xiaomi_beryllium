@@ -1,0 +1,249 @@
+--- a/techpack/audio/asoc/codecs/wcd934x/wcd934x.c
++++ b/techpack/audio/asoc/codecs/wcd934x/wcd934x.c
+@@ -20,6 +20,8 @@
+ #include <linux/regmap.h>
+ #include <linux/spi/spi.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/kobject.h>
++#include <linux/sysfs.h>
+ #include <linux/mfd/wcd9xxx/wcd9xxx_registers.h>
+ #include <soc/swr-wcd.h>
+ #include <soc/snd_event.h>
+@@ -45,6 +47,194 @@
+ 
+ #define DRV_NAME "tavil_codec"
+ 
++/*
++ * Sound control: per-path digital gain offsets in dB, applied each time a
++ * path is enabled (so they take effect on the next playback/recording).
++ * Exposed in /sys/kernel/sound_control/
++ */
++#define TAVIL_SC_MIN_DB	(-20)
++#define TAVIL_SC_MAX_DB	20
++
++static int tavil_sc_hph_l;
++static int tavil_sc_hph_r;
++static int tavil_sc_spk_l;
++static int tavil_sc_spk_r;
++static int tavil_sc_ear;
++static int tavil_sc_mic;
++static struct kobject *tavil_sc_kobj;
++
++static int tavil_sc_apply(int val, int off)
++{
++	int v = (s8)(val & 0xff) + off;
++
++	if (v < -84)
++		v = -84;
++	if (v > 40)
++		v = 40;
++	return v & 0xff;
++}
++
++static int tavil_sc_rx_apply(int val, int interp)
++{
++	int off = 0;
++
++	switch (interp) {
++	case INTERP_EAR:
++		off = READ_ONCE(tavil_sc_ear);
++		break;
++	case INTERP_HPHL:
++		off = READ_ONCE(tavil_sc_hph_l);
++		break;
++	case INTERP_HPHR:
++		off = READ_ONCE(tavil_sc_hph_r);
++		break;
++	case INTERP_SPKR1:
++		off = READ_ONCE(tavil_sc_spk_l);
++		break;
++	case INTERP_SPKR2:
++		off = READ_ONCE(tavil_sc_spk_r);
++		break;
++	default:
++		break;
++	}
++	return off ? tavil_sc_apply(val, off) : val;
++}
++
++static int tavil_sc_tx_apply(int val)
++{
++	int off = READ_ONCE(tavil_sc_mic);
++
++	return off ? tavil_sc_apply(val, off) : val;
++}
++
++static int tavil_sc_clamp(int v)
++{
++	if (v < TAVIL_SC_MIN_DB)
++		return TAVIL_SC_MIN_DB;
++	if (v > TAVIL_SC_MAX_DB)
++		return TAVIL_SC_MAX_DB;
++	return v;
++}
++
++static ssize_t tavil_sc_pair_show(int l, int r, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d %d\n", l, r);
++}
++
++static ssize_t tavil_sc_pair_store(const char *buf, size_t count,
++				   int *l, int *r)
++{
++	int a, b;
++	int n = sscanf(buf, "%d %d", &a, &b);
++
++	if (n == 1)
++		b = a;
++	else if (n != 2)
++		return -EINVAL;
++	WRITE_ONCE(*l, tavil_sc_clamp(a));
++	WRITE_ONCE(*r, tavil_sc_clamp(b));
++	return count;
++}
++
++static ssize_t headphone_gain_show(struct kobject *k,
++		struct kobj_attribute *a, char *buf)
++{
++	return tavil_sc_pair_show(tavil_sc_hph_l, tavil_sc_hph_r, buf);
++}
++
++static ssize_t headphone_gain_store(struct kobject *k,
++		struct kobj_attribute *a, const char *buf, size_t count)
++{
++	return tavil_sc_pair_store(buf, count, &tavil_sc_hph_l,
++				   &tavil_sc_hph_r);
++}
++
++static ssize_t speaker_gain_show(struct kobject *k,
++		struct kobj_attribute *a, char *buf)
++{
++	return tavil_sc_pair_show(tavil_sc_spk_l, tavil_sc_spk_r, buf);
++}
++
++static ssize_t speaker_gain_store(struct kobject *k,
++		struct kobj_attribute *a, const char *buf, size_t count)
++{
++	return tavil_sc_pair_store(buf, count, &tavil_sc_spk_l,
++				   &tavil_sc_spk_r);
++}
++
++static ssize_t earpiece_gain_show(struct kobject *k,
++		struct kobj_attribute *a, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", tavil_sc_ear);
++}
++
++static ssize_t earpiece_gain_store(struct kobject *k,
++		struct kobj_attribute *a, const char *buf, size_t count)
++{
++	int v;
++
++	if (kstrtoint(buf, 10, &v))
++		return -EINVAL;
++	WRITE_ONCE(tavil_sc_ear, tavil_sc_clamp(v));
++	return count;
++}
++
++static ssize_t mic_gain_show(struct kobject *k,
++		struct kobj_attribute *a, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", tavil_sc_mic);
++}
++
++static ssize_t mic_gain_store(struct kobject *k,
++		struct kobj_attribute *a, const char *buf, size_t count)
++{
++	int v;
++
++	if (kstrtoint(buf, 10, &v))
++		return -EINVAL;
++	WRITE_ONCE(tavil_sc_mic, tavil_sc_clamp(v));
++	return count;
++}
++
++static struct kobj_attribute headphone_gain_attr = __ATTR_RW(headphone_gain);
++static struct kobj_attribute speaker_gain_attr = __ATTR_RW(speaker_gain);
++static struct kobj_attribute earpiece_gain_attr = __ATTR_RW(earpiece_gain);
++static struct kobj_attribute mic_gain_attr = __ATTR_RW(mic_gain);
++
++static struct attribute *tavil_sc_attrs[] = {
++	&headphone_gain_attr.attr,
++	&speaker_gain_attr.attr,
++	&earpiece_gain_attr.attr,
++	&mic_gain_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group tavil_sc_group = {
++	.attrs = tavil_sc_attrs,
++};
++
++static void tavil_sc_init(void)
++{
++	if (tavil_sc_kobj)
++		return;
++	tavil_sc_kobj = kobject_create_and_add("sound_control", kernel_kobj);
++	if (!tavil_sc_kobj)
++		return;
++	if (sysfs_create_group(tavil_sc_kobj, &tavil_sc_group)) {
++		kobject_put(tavil_sc_kobj);
++		tavil_sc_kobj = NULL;
++	}
++}
++
++static void tavil_sc_exit(void)
++{
++	if (!tavil_sc_kobj)
++		return;
++	sysfs_remove_group(tavil_sc_kobj, &tavil_sc_group);
++	kobject_put(tavil_sc_kobj);
++	tavil_sc_kobj = NULL;
++}
++
+ #define WCD934X_RATES_MASK (SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
+ 			    SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000 |\
+ 			    SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_192000 |\
+@@ -4137,6 +4327,7 @@
+ 		}
+ 		val = snd_soc_component_read32(component, gain_reg);
+ 		val += offset_val;
++		val = tavil_sc_rx_apply(val, w->shift);
+ 		snd_soc_component_write(component, gain_reg, val);
+ 		tavil_codec_config_ear_spkr_gain(component, event, gain_reg);
+ 		break;
+@@ -4260,6 +4451,7 @@
+ 		}
+ 		val = snd_soc_component_read32(component, gain_reg);
+ 		val += offset_val;
++		val = tavil_sc_rx_apply(val, w->shift);
+ 		snd_soc_component_write(component, gain_reg, val);
+ 		tavil_codec_config_ear_spkr_gain(component, event, gain_reg);
+ 		break;
+@@ -4713,8 +4905,8 @@
+ 					msecs_to_jiffies(300));
+ 		/* apply gain after decimator is enabled */
+ 		snd_soc_component_write(component, tx_gain_ctl_reg,
+-			snd_soc_component_read32(
+-				component, tx_gain_ctl_reg));
++			tavil_sc_tx_apply(snd_soc_component_read32(
++				component, tx_gain_ctl_reg)));
+ 		break;
+ 	case SND_SOC_DAPM_PRE_PMD:
+ 		hpf_cut_off_freq =
+@@ -11440,6 +11632,7 @@
+ 		 __func__);
+ 		goto err_cdc_reg;
+ 	}
++	tavil_sc_init();
+ 	schedule_work(&tavil->tavil_add_child_devices_work);
+ 
+ 	ret = snd_event_client_register(pdev->dev.parent,
+@@ -11523,6 +11716,7 @@
+ 	mutex_destroy(&tavil->swr.write_mutex);
+ 	mutex_destroy(&tavil->swr.clk_mutex);
+ 
++	tavil_sc_exit();
+ 	snd_soc_unregister_component(&pdev->dev);
+ 	clk_put(tavil->wcd_ext_clk);
+ 	wcd_resmgr_remove(tavil->resmgr);
