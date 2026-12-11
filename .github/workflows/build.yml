@@ -36,6 +36,13 @@ jobs:
           git apply NoGravity-port-for-BakaSU.patch
           git status --short
 
+      - name: Apply sound control patch
+        run: |
+          test -f sound-control.patch || { echo "ERROR: sound-control.patch tidak ada di root repo"; exit 1; }
+          git apply --check sound-control.patch
+          git apply sound-control.patch
+          git status --short
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -103,4 +110,5 @@ jobs:
           name: build-log
           path: build.log
           if-no-files-found: ignore
+
           
