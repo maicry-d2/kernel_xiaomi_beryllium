@@ -9,7 +9,7 @@
  #include <linux/mfd/wcd9xxx/wcd9xxx_registers.h>
  #include <soc/swr-wcd.h>
  #include <soc/snd_event.h>
-@@ -45,6 +47,255 @@
+@@ -45,6 +47,260 @@
  
  #define DRV_NAME "tavil_codec"
  
@@ -74,6 +74,8 @@
 +	if (interp < 0 || interp >= TAVIL_SC_NUM_INTERP)
 +		return val;
 +	off = tavil_sc_rx_off(interp);
++	pr_info("tavil_sc: rx interp=%d mix=%d val=%d off=%d\n",
++		interp, mix, (s8)(val & 0xff), off);
 +	tavil_sc_rx_delta[mix][interp] = 0;
 +	if (!off)
 +		return val;
@@ -108,6 +110,8 @@
 +
 +	if (dec < 0 || dec >= TAVIL_SC_NUM_DEC)
 +		return val;
++	pr_info("tavil_sc: tx dec=%d val=%d off=%d\n",
++		dec, (s8)(val & 0xff), off);
 +	tavil_sc_tx_delta[dec] = 0;
 +	if (!off)
 +		return val;
@@ -160,6 +164,7 @@
 +		return -EINVAL;
 +	WRITE_ONCE(*l, tavil_sc_clamp(a));
 +	WRITE_ONCE(*r, tavil_sc_clamp(b));
++	pr_info("tavil_sc: set %d %d\n", *l, *r);
 +	return count;
 +}
 +
@@ -265,7 +270,7 @@
  #define WCD934X_RATES_MASK (SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
  			    SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000 |\
  			    SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_192000 |\
-@@ -4137,10 +4388,12 @@
+@@ -4137,10 +4393,12 @@
  		}
  		val = snd_soc_component_read32(component, gain_reg);
  		val += offset_val;
@@ -278,7 +283,7 @@
  		/* Clk Disable */
  		snd_soc_component_update_bits(component, mix_reg, 0x20, 0x00);
  		tavil_codec_enable_interp_clk(component, event, w->shift);
-@@ -4260,10 +4513,12 @@
+@@ -4260,10 +4518,12 @@
  		}
  		val = snd_soc_component_read32(component, gain_reg);
  		val += offset_val;
@@ -291,7 +296,7 @@
  		tavil_codec_enable_interp_clk(component, event, w->shift);
  
  		if ((tavil->swr.spkr_gain_offset ==
-@@ -4713,8 +4968,8 @@
+@@ -4713,8 +4973,8 @@
  					msecs_to_jiffies(300));
  		/* apply gain after decimator is enabled */
  		snd_soc_component_write(component, tx_gain_ctl_reg,
@@ -302,7 +307,7 @@
  		break;
  	case SND_SOC_DAPM_PRE_PMD:
  		hpf_cut_off_freq =
-@@ -4745,6 +5000,7 @@
+@@ -4745,6 +5005,7 @@
  				&tavil->tx_mute_dwork[decimator].dwork);
  		break;
  	case SND_SOC_DAPM_POST_PMD:
@@ -310,7 +315,7 @@
  		snd_soc_component_update_bits(component, tx_vol_ctl_reg,
  					0x10, 0x00);
  		snd_soc_component_update_bits(component, dec_cfg_reg,
-@@ -11440,6 +11696,7 @@
+@@ -11440,6 +11701,7 @@
  		 __func__);
  		goto err_cdc_reg;
  	}
@@ -318,7 +323,7 @@
  	schedule_work(&tavil->tavil_add_child_devices_work);
  
  	ret = snd_event_client_register(pdev->dev.parent,
-@@ -11523,6 +11780,7 @@
+@@ -11523,6 +11785,7 @@
  	mutex_destroy(&tavil->swr.write_mutex);
  	mutex_destroy(&tavil->swr.clk_mutex);
  
