@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        susfs: ['false', 'true', 'nomount']
+        susfs: ['cfi', 'core']
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
@@ -84,9 +84,18 @@ jobs:
               --disable KSU_SUSFS_OPEN_REDIRECT \
               --disable KSU_SUSFS_SUS_MAP
           fi
-          # Varian "nomount": SUS_MOUNT (reorder mnt_id tanpa lock) dimatikan juga.
-          if [ "${{ matrix.susfs }}" = "nomount" ]; then
-            scripts/config --file out/.config --disable KSU_SUSFS_SUS_MOUNT
+          # Varian diagnosis (SUS_MOUNT sudah terbukti bukan penyebab tunggal).
+          if [ "${{ matrix.susfs }}" = "cfi" ]; then
+            # PATH + KSTAT + SPOOF_UNAME aktif, SUS_MOUNT mati, CFI hanya memberi peringatan.
+            scripts/config --file out/.config --disable KSU_SUSFS_SUS_MOUNT --enable CFI_PERMISSIVE
+          fi
+          if [ "${{ matrix.susfs }}" = "core" ]; then
+            # SUSFS inti saja: semua fitur tambahan mati.
+            scripts/config --file out/.config \
+              --disable KSU_SUSFS_SUS_MOUNT \
+              --disable KSU_SUSFS_SUS_PATH \
+              --disable KSU_SUSFS_SUS_KSTAT \
+              --disable KSU_SUSFS_SPOOF_UNAME
           fi
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang \
             CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
@@ -95,8 +104,11 @@ jobs:
           if [ "${{ matrix.susfs }}" != "false" ]; then
             grep -q "^CONFIG_KSU_SUSFS=y" out/.config || { echo "ERROR: SUSFS tidak aktif setelah olddefconfig"; exit 1; }
           fi
-          if [ "${{ matrix.susfs }}" = "nomount" ]; then
-            grep -q "^CONFIG_KSU_SUSFS_SUS_MOUNT=y" out/.config && { echo "ERROR: SUS_MOUNT masih aktif"; exit 1; } || true
+          if [ "${{ matrix.susfs }}" = "cfi" ]; then
+            grep -q "^CONFIG_CFI_PERMISSIVE=y" out/.config || { echo "ERROR: CFI_PERMISSIVE tidak aktif"; exit 1; }
+          fi
+          if [ "${{ matrix.susfs }}" = "core" ]; then
+            grep -qE "^CONFIG_KSU_SUSFS_(SUS_PATH|SUS_KSTAT|SPOOF_UNAME|SUS_MOUNT)=y" out/.config && { echo "ERROR: fitur SUSFS masih aktif di varian core"; exit 1; } || true
           fi
 
       - name: Build kernel
@@ -121,7 +133,7 @@ jobs:
 
       - name: Package AnyKernel3 zip
         run: |
-          case "${{ matrix.susfs }}" in true) ZIP=BakaSU-NoGravity-beryllium-susfs-min.zip;; nomount) ZIP=BakaSU-NoGravity-beryllium-susfs-nomount.zip;; *) ZIP=BakaSU-NoGravity-beryllium.zip;; esac
+          case "${{ matrix.susfs }}" in cfi) ZIP=BakaSU-NoGravity-beryllium-susfs-cfi.zip;; core) ZIP=BakaSU-NoGravity-beryllium-susfs-core.zip;; *) ZIP=BakaSU-NoGravity-beryllium.zip;; esac
           echo "ZIP=$ZIP" >> "$GITHUB_ENV"
           test -f out/arch/arm64/boot/Image.gz-dtb
           mkdir ak3 && cd ak3
