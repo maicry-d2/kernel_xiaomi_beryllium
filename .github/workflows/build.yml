@@ -4,6 +4,11 @@ on:
   push:
     branches: [ BakaSU ]
   workflow_dispatch:
+    inputs:
+      susfs:
+        description: 'Build varian SUSFS minimal (tes stabilitas)'
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -62,10 +67,28 @@ jobs:
           # Battery saver bawaan BakaSU membatasi CPU (1.21/1.57 GHz); matikan
           # supaya frekuensi bisa diatur manual lewat kernel manager.
           scripts/config --file out/.config --disable BATTERY_SAVER
+          # Varian SUSFS minimal: fitur yang sering bikin reboot dimatikan dulu.
+          if [ "${{ inputs.susfs }}" = "true" ]; then
+            scripts/config --file out/.config \
+              --disable KSU_MANUAL_HOOK \
+              --enable KSU_SUSFS \
+              --enable KSU_SUSFS_SUS_PATH \
+              --enable KSU_SUSFS_SUS_MOUNT \
+              --enable KSU_SUSFS_SUS_KSTAT \
+              --enable KSU_SUSFS_SPOOF_UNAME \
+              --disable KSU_SUSFS_ENABLE_LOG \
+              --disable KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+              --disable KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+              --disable KSU_SUSFS_OPEN_REDIRECT \
+              --disable KSU_SUSFS_SUS_MAP
+          fi
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang \
             CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
             olddefconfig
-          grep -E "CONFIG_(CPU_INPUT_BOOST|BOEFFLA_WL_BLOCKER|BATTERY_SAVER|EROFS_FS|KSU|MFD_SPK_ID|MACH_XIAOMI_E10)=" out/.config || true
+          grep -E "CONFIG_(CPU_INPUT_BOOST|BOEFFLA_WL_BLOCKER|BATTERY_SAVER|EROFS_FS|MFD_SPK_ID|MACH_XIAOMI_E10)=|CONFIG_KSU[A-Z_]*=" out/.config || true
+          if [ "${{ inputs.susfs }}" = "true" ]; then
+            grep -q "^CONFIG_KSU_SUSFS=y" out/.config || { echo "ERROR: SUSFS tidak aktif setelah olddefconfig"; exit 1; }
+          fi
 
       - name: Build kernel
         run: |
@@ -89,19 +112,21 @@ jobs:
 
       - name: Package AnyKernel3 zip
         run: |
+          if [ "${{ inputs.susfs }}" = "true" ]; then ZIP=BakaSU-NoGravity-beryllium-susfs-min.zip; else ZIP=BakaSU-NoGravity-beryllium.zip; fi
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
           test -f out/arch/arm64/boot/Image.gz-dtb
           mkdir ak3 && cd ak3
           unzip -q ../ak3-base.zip
           cp ../out/arch/arm64/boot/Image.gz-dtb .
-          zip -q -r9 ../BakaSU-NoGravity-beryllium.zip .
+          zip -q -r9 "../$ZIP" .
           cd ..
-          ls -la BakaSU-NoGravity-beryllium.zip
+          ls -la "$ZIP"
 
       - name: Upload zip
         uses: actions/upload-artifact@v4
         with:
-          name: BakaSU-NoGravity-beryllium
-          path: BakaSU-NoGravity-beryllium.zip
+          name: ${{ env.ZIP }}
+          path: ${{ env.ZIP }}
 
       - name: Upload build log
         if: always()
