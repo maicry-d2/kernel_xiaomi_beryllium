@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        susfs: ['cfi', 'core']
+        susfs: ['false']
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
