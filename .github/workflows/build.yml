@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        susfs: ['false', 'true']
+        susfs: ['false', 'true', 'nomount']
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
@@ -32,7 +32,7 @@ jobs:
       - name: Check uploaded files
         run: |
           # Varian SUSFS memakai patch tersendiri (yang memuat hook SUSFS).
-          if [ "${{ matrix.susfs }}" = "true" ]; then P=NoGravity-port-for-BakaSU-susfs.patch; else P=NoGravity-port-for-BakaSU.patch; fi
+          if [ "${{ matrix.susfs }}" != "false" ]; then P=NoGravity-port-for-BakaSU-susfs.patch; else P=NoGravity-port-for-BakaSU.patch; fi
           echo "PATCH_FILE=$P" >> "$GITHUB_ENV"
           test -f "$P" || { echo "ERROR: $P tidak ada di root repo"; exit 1; }
           test -f ak3-base.zip || { echo "ERROR: ak3-base.zip tidak ada di root repo"; exit 1; }
@@ -70,7 +70,7 @@ jobs:
           # supaya frekuensi bisa diatur manual lewat kernel manager.
           scripts/config --file out/.config --disable BATTERY_SAVER
           # Varian SUSFS minimal: fitur yang sering bikin reboot dimatikan dulu.
-          if [ "${{ matrix.susfs }}" = "true" ]; then
+          if [ "${{ matrix.susfs }}" != "false" ]; then
             scripts/config --file out/.config \
               --disable KSU_MANUAL_HOOK \
               --enable KSU_SUSFS \
@@ -84,12 +84,19 @@ jobs:
               --disable KSU_SUSFS_OPEN_REDIRECT \
               --disable KSU_SUSFS_SUS_MAP
           fi
+          # Varian "nomount": SUS_MOUNT (reorder mnt_id tanpa lock) dimatikan juga.
+          if [ "${{ matrix.susfs }}" = "nomount" ]; then
+            scripts/config --file out/.config --disable KSU_SUSFS_SUS_MOUNT
+          fi
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang \
             CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
             olddefconfig
           grep -E "CONFIG_(CPU_INPUT_BOOST|BOEFFLA_WL_BLOCKER|BATTERY_SAVER|EROFS_FS|MFD_SPK_ID|MACH_XIAOMI_E10)=|CONFIG_KSU[A-Z_]*=" out/.config || true
-          if [ "${{ matrix.susfs }}" = "true" ]; then
+          if [ "${{ matrix.susfs }}" != "false" ]; then
             grep -q "^CONFIG_KSU_SUSFS=y" out/.config || { echo "ERROR: SUSFS tidak aktif setelah olddefconfig"; exit 1; }
+          fi
+          if [ "${{ matrix.susfs }}" = "nomount" ]; then
+            grep -q "^CONFIG_KSU_SUSFS_SUS_MOUNT=y" out/.config && { echo "ERROR: SUS_MOUNT masih aktif"; exit 1; } || true
           fi
 
       - name: Build kernel
@@ -114,7 +121,7 @@ jobs:
 
       - name: Package AnyKernel3 zip
         run: |
-          if [ "${{ matrix.susfs }}" = "true" ]; then ZIP=BakaSU-NoGravity-beryllium-susfs-min.zip; else ZIP=BakaSU-NoGravity-beryllium.zip; fi
+          case "${{ matrix.susfs }}" in true) ZIP=BakaSU-NoGravity-beryllium-susfs-min.zip;; nomount) ZIP=BakaSU-NoGravity-beryllium-susfs-nomount.zip;; *) ZIP=BakaSU-NoGravity-beryllium.zip;; esac
           echo "ZIP=$ZIP" >> "$GITHUB_ENV"
           test -f out/arch/arm64/boot/Image.gz-dtb
           mkdir ak3 && cd ak3
