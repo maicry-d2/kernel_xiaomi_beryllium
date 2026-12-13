@@ -31,13 +31,16 @@ jobs:
 
       - name: Check uploaded files
         run: |
-          test -f NoGravity-port-for-BakaSU.patch || { echo "ERROR: NoGravity-port-for-BakaSU.patch tidak ada di root repo"; exit 1; }
+          # Varian SUSFS memakai patch tersendiri (yang memuat hook SUSFS).
+          if [ "${{ matrix.susfs }}" = "true" ]; then P=NoGravity-port-for-BakaSU-susfs.patch; else P=NoGravity-port-for-BakaSU.patch; fi
+          echo "PATCH_FILE=$P" >> "$GITHUB_ENV"
+          test -f "$P" || { echo "ERROR: $P tidak ada di root repo"; exit 1; }
           test -f ak3-base.zip || { echo "ERROR: ak3-base.zip tidak ada di root repo"; exit 1; }
 
       - name: Apply NoGravity port patch
         run: |
-          git apply --check NoGravity-port-for-BakaSU.patch
-          git apply NoGravity-port-for-BakaSU.patch
+          git apply --check "$PATCH_FILE"
+          git apply "$PATCH_FILE"
           git status --short
 
       - name: Apply sound control patch
