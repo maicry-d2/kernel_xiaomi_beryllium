@@ -4,14 +4,13 @@ on:
   push:
     branches: [ BakaSU ]
   workflow_dispatch:
-    inputs:
-      susfs:
-        description: 'Build varian SUSFS minimal (tes stabilitas)'
-        type: boolean
-        default: false
 
 jobs:
   build:
+    strategy:
+      fail-fast: false
+      matrix:
+        susfs: ['false', 'true']
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
@@ -68,7 +67,7 @@ jobs:
           # supaya frekuensi bisa diatur manual lewat kernel manager.
           scripts/config --file out/.config --disable BATTERY_SAVER
           # Varian SUSFS minimal: fitur yang sering bikin reboot dimatikan dulu.
-          if [ "${{ inputs.susfs }}" = "true" ]; then
+          if [ "${{ matrix.susfs }}" = "true" ]; then
             scripts/config --file out/.config \
               --disable KSU_MANUAL_HOOK \
               --enable KSU_SUSFS \
@@ -86,7 +85,7 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
             olddefconfig
           grep -E "CONFIG_(CPU_INPUT_BOOST|BOEFFLA_WL_BLOCKER|BATTERY_SAVER|EROFS_FS|MFD_SPK_ID|MACH_XIAOMI_E10)=|CONFIG_KSU[A-Z_]*=" out/.config || true
-          if [ "${{ inputs.susfs }}" = "true" ]; then
+          if [ "${{ matrix.susfs }}" = "true" ]; then
             grep -q "^CONFIG_KSU_SUSFS=y" out/.config || { echo "ERROR: SUSFS tidak aktif setelah olddefconfig"; exit 1; }
           fi
 
@@ -112,7 +111,7 @@ jobs:
 
       - name: Package AnyKernel3 zip
         run: |
-          if [ "${{ inputs.susfs }}" = "true" ]; then ZIP=BakaSU-NoGravity-beryllium-susfs-min.zip; else ZIP=BakaSU-NoGravity-beryllium.zip; fi
+          if [ "${{ matrix.susfs }}" = "true" ]; then ZIP=BakaSU-NoGravity-beryllium-susfs-min.zip; else ZIP=BakaSU-NoGravity-beryllium.zip; fi
           echo "ZIP=$ZIP" >> "$GITHUB_ENV"
           test -f out/arch/arm64/boot/Image.gz-dtb
           mkdir ak3 && cd ak3
