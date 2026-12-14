@@ -1,0 +1,3997 @@
+diff --git a/arch/arm64/configs/vendor/xiaomi/beryllium.config b/arch/arm64/configs/vendor/xiaomi/beryllium.config
+index b7e76a9d9..a9b6a28ce 100644
+--- a/arch/arm64/configs/vendor/xiaomi/beryllium.config
++++ b/arch/arm64/configs/vendor/xiaomi/beryllium.config
+@@ -17,3 +17,41 @@ CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
+ 
+ # Power Optimization & Battery Saver
+ CONFIG_BATTERY_SAVER=y
++
++# NoGravityKernel features ported
++CONFIG_CPU_INPUT_BOOST=y
++CONFIG_INPUT_BOOST_DURATION_MS=64
++CONFIG_INPUT_BOOST_FREQ_LP=748800
++CONFIG_INPUT_BOOST_FREQ_PERF=1056000
++CONFIG_REMOVE_INPUT_BOOST_FREQ_LP=300000
++CONFIG_REMOVE_INPUT_BOOST_FREQ_PERF=825600
++CONFIG_BOEFFLA_WL_BLOCKER=y
++
++# walt governor (selectable, schedutil stays default)
++CONFIG_CPU_FREQ_GOV_WALT=y
++
++# BBR v1, set as the default congestion control
++CONFIG_TCP_CONG_ADVANCED=y
++CONFIG_TCP_CONG_BBR=y
++CONFIG_NET_SCH_FQ=y
++CONFIG_DEFAULT_BBR=y
++# CONFIG_DEFAULT_CUBIC is not set
++# CONFIG_DEFAULT_RENO is not set
++CONFIG_DEFAULT_TCP_CONG="bbr"
++# CONFIG_TCP_CONG_BIC is not set
++# CONFIG_TCP_CONG_WESTWOOD is not set
++# CONFIG_TCP_CONG_HTCP is not set
++# CONFIG_TCP_CONG_HSTCP is not set
++# CONFIG_TCP_CONG_HYBLA is not set
++# CONFIG_TCP_CONG_VEGAS is not set
++# CONFIG_TCP_CONG_NV is not set
++# CONFIG_TCP_CONG_SCALABLE is not set
++# CONFIG_TCP_CONG_LP is not set
++# CONFIG_TCP_CONG_VENO is not set
++# CONFIG_TCP_CONG_YEAH is not set
++# CONFIG_TCP_CONG_ILLINOIS is not set
++# CONFIG_TCP_CONG_DCTCP is not set
++# CONFIG_TCP_CONG_CDG is not set
++
++# NTSYNC: NT synchronization primitives (/dev/ntsync) for Wine/Winlator
++CONFIG_NTSYNC=y
+diff --git a/drivers/base/power/Makefile b/drivers/base/power/Makefile
+index ec5bb190b..c10751233 100644
+--- a/drivers/base/power/Makefile
++++ b/drivers/base/power/Makefile
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_PM)	+= sysfs.o generic_ops.o common.o qos.o runtime.o wakeirq.o
+ obj-$(CONFIG_PM_SLEEP)	+= main.o wakeup.o wakeup_stats.o
++obj-$(CONFIG_BOEFFLA_WL_BLOCKER)	+= boeffla_wl_blocker.o
+ obj-$(CONFIG_PM_TRACE_RTC)	+= trace.o
+ obj-$(CONFIG_PM_GENERIC_DOMAINS)	+=  domain.o domain_governor.o
+ obj-$(CONFIG_HAVE_CLK)	+= clock_ops.o
+diff --git a/drivers/base/power/boeffla_wl_blocker.c b/drivers/base/power/boeffla_wl_blocker.c
+new file mode 100644
+index 000000000..e9c93ce97
+--- /dev/null
++++ b/drivers/base/power/boeffla_wl_blocker.c
+@@ -0,0 +1,236 @@
++/*
++ * Author: andip71, 01.09.2017
++ *
++ * Version 1.1.0
++ *
++ * This software is licensed under the terms of the GNU General Public
++ * License version 2, as published by the Free Software Foundation, and
++ * may be copied, distributed, and modified under those terms.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ */
++
++/*
++ * Change log:
++ *
++ * 1.1.0 (01.09.2017)
++ *   - By default, the following wakelocks are blocked in an own list
++ *     qcom_rx_wakelock, wlan, wlan_wow_wl, wlan_extscan_wl, NETLINK
++ *
++ * 1.0.1 (29.08.2017)
++ *   - Add killing wakelock when currently active
++ *
++ * 1.0.0 (28.08.2017)
++ *   - Initial version
++ *
++ */
++
++#include <linux/module.h>
++#include <linux/kobject.h>
++#include <linux/sysfs.h>
++#include <linux/device.h>
++#include <linux/miscdevice.h>
++#include <linux/printk.h>
++#include "boeffla_wl_blocker.h"
++
++
++/*****************************************/
++// Variables
++/*****************************************/
++
++char list_wl[LENGTH_LIST_WL] = {0};
++char list_wl_default[LENGTH_LIST_WL_DEFAULT] = {0};
++
++extern char list_wl_search[LENGTH_LIST_WL_SEARCH];
++extern bool wl_blocker_active;
++extern bool wl_blocker_debug;
++
++
++/*****************************************/
++// internal functions
++/*****************************************/
++
++static void build_search_string(char *list1, char *list2)
++{
++	// store wakelock list and search string (with semicolons added at start and end)
++	sprintf(list_wl_search, ";%s;%s;", list1, list2);
++
++	// set flag if wakelock blocker should be active (for performance reasons)
++	if (strlen(list_wl_search) > 5)
++		wl_blocker_active = true;
++	else
++		wl_blocker_active = false;
++}
++
++
++/*****************************************/
++// sysfs interface functions
++/*****************************************/
++
++// show list of user configured wakelocks
++static ssize_t wakelock_blocker_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	// return list of wakelocks to be blocked
++	return sprintf(buf, "%s\n", list_wl);
++}
++
++
++// store list of user configured wakelocks
++static ssize_t wakelock_blocker_store(struct device * dev, struct device_attribute *attr,
++			     const char * buf, size_t n)
++{
++	int len = n;
++
++	// check if string is too long to be stored
++	if (len > LENGTH_LIST_WL)
++		return -EINVAL;
++
++	// store user configured wakelock list and rebuild search string
++	sscanf(buf, "%s", list_wl);
++	build_search_string(list_wl_default, list_wl);
++
++	return n;
++}
++
++
++// show list of default, predefined wakelocks
++static ssize_t wakelock_blocker_default_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	// return list of wakelocks to be blocked
++	return sprintf(buf, "%s\n", list_wl_default);
++}
++
++
++// store list of default, predefined wakelocks
++static ssize_t wakelock_blocker_default_store(struct device * dev, struct device_attribute *attr,
++			     const char * buf, size_t n)
++{
++	int len = n;
++
++	// check if string is too long to be stored
++	if (len > LENGTH_LIST_WL_DEFAULT)
++		return -EINVAL;
++
++	// store default, predefined wakelock list and rebuild search string
++	sscanf(buf, "%s", list_wl_default);
++	build_search_string(list_wl_default, list_wl);
++
++	return n;
++}
++
++
++// show debug information of driver internals
++static ssize_t debug_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	// return current debug status
++	return sprintf(buf, "Debug status: %d\n\nUser list: %s\nDefault list: %s\nSearch list: %s\nActive: %d\n",
++					wl_blocker_debug, list_wl, list_wl_default, list_wl_search, wl_blocker_active);
++}
++
++
++// store debug mode on/off (1/0)
++static ssize_t debug_store(struct device *dev, struct device_attribute *attr,
++						const char *buf, size_t count)
++{
++	unsigned int ret = -EINVAL;
++	unsigned int val;
++
++	// check data and store if valid
++	ret = sscanf(buf, "%d", &val);
++
++	if (ret != 1)
++		return -EINVAL;
++
++	if (val == 1)
++		wl_blocker_debug = true;
++	else
++		wl_blocker_debug = false;
++
++	return count;
++}
++
++
++static ssize_t version_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	// return version information
++	return sprintf(buf, "%s\n", BOEFFLA_WL_BLOCKER_VERSION);
++}
++
++
++
++/*****************************************/
++// Initialize sysfs objects
++/*****************************************/
++
++// define objects
++static DEVICE_ATTR(wakelock_blocker, 0644, wakelock_blocker_show, wakelock_blocker_store);
++static DEVICE_ATTR(wakelock_blocker_default, 0644, wakelock_blocker_default_show, wakelock_blocker_default_store);
++static DEVICE_ATTR(debug, 0664, debug_show, debug_store);
++static DEVICE_ATTR(version, 0664, version_show, NULL);
++
++// define attributes
++static struct attribute *boeffla_wl_blocker_attributes[] = {
++	&dev_attr_wakelock_blocker.attr,
++	&dev_attr_wakelock_blocker_default.attr,
++	&dev_attr_debug.attr,
++	&dev_attr_version.attr,
++	NULL
++};
++
++// define attribute group
++static struct attribute_group boeffla_wl_blocker_control_group = {
++	.attrs = boeffla_wl_blocker_attributes,
++};
++
++// define control device
++static struct miscdevice boeffla_wl_blocker_control_device = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "boeffla_wakelock_blocker",
++};
++
++
++/*****************************************/
++// Driver init and exit functions
++/*****************************************/
++
++static int boeffla_wl_blocker_init(void)
++{
++	// register boeffla wakelock blocker control device
++	misc_register(&boeffla_wl_blocker_control_device);
++	if (sysfs_create_group(&boeffla_wl_blocker_control_device.this_device->kobj,
++				&boeffla_wl_blocker_control_group) < 0) {
++		printk("Boeffla WL blocker: failed to create sys fs object.\n");
++		return 0;
++	}
++
++	// initialize default list
++	sprintf(list_wl_default, "%s", LIST_WL_DEFAULT);
++	build_search_string(list_wl_default, list_wl);
++
++	// Print debug info
++	printk("Boeffla WL blocker: driver version %s started\n", BOEFFLA_WL_BLOCKER_VERSION);
++
++	return 0;
++}
++
++
++static void boeffla_wl_blocker_exit(void)
++{
++	// remove boeffla wakelock blocker control device
++	sysfs_remove_group(&boeffla_wl_blocker_control_device.this_device->kobj,
++                           &boeffla_wl_blocker_control_group);
++
++	// Print debug info
++	printk("Boeffla WL blocker: driver stopped\n");
++}
++
++
++/* define driver entry points */
++module_init(boeffla_wl_blocker_init);
++module_exit(boeffla_wl_blocker_exit);
+diff --git a/drivers/base/power/boeffla_wl_blocker.h b/drivers/base/power/boeffla_wl_blocker.h
+new file mode 100644
+index 000000000..f7a8d2548
+--- /dev/null
++++ b/drivers/base/power/boeffla_wl_blocker.h
+@@ -0,0 +1,23 @@
++/*
++ * Author: andip71, 01.09.2017
++ *
++ * Version 1.1.0
++ *
++ * This software is licensed under the terms of the GNU General Public
++ * License version 2, as published by the Free Software Foundation, and
++ * may be copied, distributed, and modified under those terms.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ */
++
++#define BOEFFLA_WL_BLOCKER_VERSION	"1.1.0"
++
++#define LIST_WL_DEFAULT				""
++
++#define LENGTH_LIST_WL				1024
++#define LENGTH_LIST_WL_DEFAULT		114
++#define LENGTH_LIST_WL_SEARCH		LENGTH_LIST_WL + LENGTH_LIST_WL_DEFAULT + 5
+diff --git a/drivers/base/power/wakeup.c b/drivers/base/power/wakeup.c
+index f72608d1b..8101b37ea 100644
+--- a/drivers/base/power/wakeup.c
++++ b/drivers/base/power/wakeup.c
+@@ -25,6 +25,16 @@
+ 
+ #include "power.h"
+ 
++#ifdef CONFIG_BOEFFLA_WL_BLOCKER
++#include "boeffla_wl_blocker.h"
++
++char list_wl_search[LENGTH_LIST_WL_SEARCH] = {0};
++bool wl_blocker_active = false;
++bool wl_blocker_debug = false;
++
++static void wakeup_source_deactivate(struct wakeup_source *ws);
++#endif
++
+ #ifndef CONFIG_SUSPEND
+ suspend_state_t pm_suspend_target_state;
+ #define pm_suspend_target_state	(PM_SUSPEND_ON)
+@@ -557,6 +567,48 @@ static void wakeup_source_activate(struct wakeup_source *ws)
+ 	trace_wakeup_source_activate(ws->name, cec);
+ }
+ 
++#ifdef CONFIG_BOEFFLA_WL_BLOCKER
++/* Check if a wakelock is on the wakelock blocker list */
++static bool check_for_block(struct wakeup_source *ws)
++{
++	char wakelock_name[52] = {0};
++	int length;
++
++	if (!ws || !ws->name)
++		return false;
++
++	if (wl_blocker_debug)
++		printk("Boeffla WL blocker: %s requested\n", ws->name);
++
++	/* no list of wakelocks to block: nothing to check */
++	if (!wl_blocker_active)
++		return false;
++
++	/* wake lock names handled have maximum length=50 and minimum=1 */
++	length = strlen(ws->name);
++	if ((length > 50) || (length < 1))
++		return false;
++
++	sprintf(wakelock_name, ";%s;", ws->name);
++
++	if (strstr(list_wl_search, wakelock_name) == NULL)
++		return false;
++
++	if (wl_blocker_debug)
++		printk("Boeffla WL blocker: %s blocked\n", ws->name);
++
++	/* if it is currently active, deactivate it immediately */
++	if (ws->active) {
++		wakeup_source_deactivate(ws);
++
++		if (wl_blocker_debug)
++			printk("Boeffla WL blocker: %s killed\n", ws->name);
++	}
++
++	return true;
++}
++#endif
++
+ /**
+  * wakeup_source_report_event - Report wakeup event using the given source.
+  * @ws: Wakeup source to report the event for.
+@@ -564,6 +616,11 @@ static void wakeup_source_activate(struct wakeup_source *ws)
+  */
+ static void wakeup_source_report_event(struct wakeup_source *ws, bool hard)
+ {
++#ifdef CONFIG_BOEFFLA_WL_BLOCKER
++	/* blocked wakelocks neither count as events nor wake the system */
++	if (check_for_block(ws))
++		return;
++#endif
+ 	ws->event_count++;
+ 	/* This is racy, but the counter is approximate anyway. */
+ 	if (events_check_enabled)
+@@ -862,7 +919,10 @@ void pm_print_active_wakeup_sources(void)
+ 	list_for_each_entry_rcu(ws, &wakeup_sources, entry) {
+ 		if (ws->active) {
+ 			pr_debug("active wakeup source: %s\n", ws->name);
+-			active = 1;
++#ifdef CONFIG_BOEFFLA_WL_BLOCKER
++			if (!check_for_block(ws))
++#endif
++				active = 1;
+ 		} else if (!active &&
+ 			   (!last_activity_ws ||
+ 			    ktime_to_ns(ws->last_time) >
+diff --git a/drivers/cpufreq/Kconfig b/drivers/cpufreq/Kconfig
+index d49ac2073..b5f47199e 100644
+--- a/drivers/cpufreq/Kconfig
++++ b/drivers/cpufreq/Kconfig
+@@ -203,6 +203,16 @@ config CPU_BOOST
+ 
+ 	  If in doubt, say N.
+ 
++config CPU_FREQ_GOV_WALT
++	bool "'walt' cpufreq policy governor (selectable copy of WALT schedutil)"
++	depends on CPU_FREQ && SMP && SCHED_WALT
++	select CPU_FREQ_GOV_ATTR_SET
++	select IRQ_WORK
++	help
++	  Additional governor with its own tunables, using the same WALT
++	  utilization data as schedutil.  It is never the default governor.
++	  If in doubt, say N.
++
+ config CPU_FREQ_GOV_SCHEDUTIL
+ 	bool "'schedutil' cpufreq policy governor"
+ 	depends on CPU_FREQ && SMP
+@@ -220,6 +230,51 @@ config CPU_FREQ_GOV_SCHEDUTIL
+ 
+ 	  If in doubt, say N.
+ 
++config CPU_INPUT_BOOST
++	bool "CPU Input Boost"
++	depends on CPU_FREQ
++	help
++	  Temporarily raises the minimum CPU frequency on touchscreen,
++	  touchpad and key input. The boost never lowers a minimum frequency
++	  set through scaling_min_freq and is capped at scaling_max_freq.
++	  Tunables are exposed in /sys/module/cpu_input_boost/parameters/.
++
++if CPU_INPUT_BOOST
++
++config INPUT_BOOST_DURATION_MS
++	int "Input boost duration"
++	default "64"
++	help
++	  Input boost duration in milliseconds.
++
++config INPUT_BOOST_FREQ_LP
++	int "Low-power cluster boost freq"
++	default "0"
++	help
++	  Input boost frequency (kHz) for the low-power CPU cluster.
++
++config INPUT_BOOST_FREQ_PERF
++	int "Performance cluster boost freq"
++	default "0"
++	help
++	  Input boost frequency (kHz) for the performance CPU cluster.
++
++config REMOVE_INPUT_BOOST_FREQ_LP
++	int "Low-power cluster minimum frequency floor"
++	default "0"
++	help
++	  Minimum frequency floor (kHz) for the low-power cluster while no
++	  boost is active. 0 means no floor.
++
++config REMOVE_INPUT_BOOST_FREQ_PERF
++	int "Performance cluster minimum frequency floor"
++	default "0"
++	help
++	  Minimum frequency floor (kHz) for the performance cluster while no
++	  boost is active. 0 means no floor.
++
++endif
++
+ comment "CPU frequency scaling drivers"
+ 
+ config CPUFREQ_DT
+diff --git a/drivers/cpufreq/Makefile b/drivers/cpufreq/Makefile
+index 9dfd353f0..0e9c9b289 100644
+--- a/drivers/cpufreq/Makefile
++++ b/drivers/cpufreq/Makefile
+@@ -17,6 +17,7 @@ obj-$(CONFIG_CPU_FREQ_GOV_CONSERVATIVE)	+= cpufreq_conservative.o
+ obj-$(CONFIG_CPU_FREQ_GOV_COMMON)		+= cpufreq_governor.o
+ obj-$(CONFIG_CPU_FREQ_GOV_ATTR_SET)	+= cpufreq_governor_attr_set.o
+ obj-$(CONFIG_CPU_BOOST)			+= cpu-boost.o
++obj-$(CONFIG_CPU_INPUT_BOOST)		+= cpu_input_boost.o
+ 
+ obj-$(CONFIG_CPUFREQ_DT)		+= cpufreq-dt.o
+ obj-$(CONFIG_CPUFREQ_DT_PLATDEV)	+= cpufreq-dt-platdev.o
+diff --git a/drivers/cpufreq/cpu_input_boost.c b/drivers/cpufreq/cpu_input_boost.c
+new file mode 100644
+index 000000000..47dba9338
+--- /dev/null
++++ b/drivers/cpufreq/cpu_input_boost.c
+@@ -0,0 +1,331 @@
++/*
++ * Copyright (C) 2018, Sultan Alsawaf <sultanxda@gmail.com>
++ *
++ * Adapted for the BakaSU beryllium tree (ported from NoGravityKernel):
++ *  - cluster detection by CPU number (SDM845: CPU0-3 little, CPU4-7 big)
++ *    instead of cpu_lp_mask/cpu_perf_mask, which this tree does not have
++ *  - no framebuffer notifier (no display notifier is delivered in this
++ *    tree); input events only happen while the screen is on anyway
++ *  - never lowers a minimum frequency set through scaling_min_freq, so
++ *    manual limits (e.g. from a kernel manager) keep working
++ *  - the boost duration module parameter is actually honoured
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 and
++ * only version 2 as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ */
++
++#define pr_fmt(fmt) "cpu_input_boost: " fmt
++
++#include <linux/cpu.h>
++#include <linux/cpufreq.h>
++#include <linux/kthread.h>
++#include <linux/input.h>
++#include <linux/moduleparam.h>
++#include <linux/sched.h>
++#include <linux/sched/prio.h>
++#include <linux/slab.h>
++#include <linux/version.h>
++
++/* The sched_param struct is located elsewhere in newer kernels */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 10, 0)
++#include <uapi/linux/sched/types.h>
++#endif
++
++/* SDM845: CPU0-3 are the little (LP) cluster, CPU4-7 the big (perf) cluster */
++#define LP_CLUSTER_NR_CPUS	4
++
++static unsigned int input_boost_freq_lp = CONFIG_INPUT_BOOST_FREQ_LP;
++static unsigned int input_boost_freq_hp = CONFIG_INPUT_BOOST_FREQ_PERF;
++static unsigned short input_boost_duration = CONFIG_INPUT_BOOST_DURATION_MS;
++
++/* Floor applied to policy->min while no boost is active (0 = no floor) */
++static unsigned int remove_input_boost_freq_lp = CONFIG_REMOVE_INPUT_BOOST_FREQ_LP;
++static unsigned int remove_input_boost_freq_perf = CONFIG_REMOVE_INPUT_BOOST_FREQ_PERF;
++
++module_param(input_boost_freq_lp, uint, 0644);
++module_param(input_boost_freq_hp, uint, 0644);
++module_param(input_boost_duration, ushort, 0644);
++module_param(remove_input_boost_freq_lp, uint, 0644);
++module_param(remove_input_boost_freq_perf, uint, 0644);
++
++/* Available bits for boost state */
++#define INPUT_BOOST		BIT(0)
++
++struct boost_drv {
++	struct delayed_work input_unboost;
++	struct notifier_block cpu_notif;
++	wait_queue_head_t boost_waitq;
++	atomic_t state;
++};
++
++static inline bool is_lp_cpu(unsigned int cpu)
++{
++	return cpu < LP_CLUSTER_NR_CPUS;
++}
++
++static u32 get_input_boost_freq(struct cpufreq_policy *policy)
++{
++	u32 freq;
++
++	if (is_lp_cpu(policy->cpu))
++		freq = input_boost_freq_lp;
++	else
++		freq = input_boost_freq_hp;
++
++	return min(freq, policy->max);
++}
++
++static u32 get_floor_freq(struct cpufreq_policy *policy)
++{
++	u32 freq;
++
++	if (is_lp_cpu(policy->cpu))
++		freq = remove_input_boost_freq_lp;
++	else
++		freq = remove_input_boost_freq_perf;
++
++	return min(freq, policy->max);
++}
++
++static u32 get_boost_state(struct boost_drv *b)
++{
++	return atomic_read(&b->state);
++}
++
++static void set_boost_bit(struct boost_drv *b, u32 state)
++{
++	atomic_or(state, &b->state);
++}
++
++static void clear_boost_bit(struct boost_drv *b, u32 state)
++{
++	atomic_andnot(state, &b->state);
++}
++
++static void update_online_cpu_policy(void)
++{
++	bool lp_done = false, perf_done = false;
++	unsigned int cpu;
++
++	/* Only one CPU from each cluster needs to be updated */
++	get_online_cpus();
++	for_each_online_cpu(cpu) {
++		if (is_lp_cpu(cpu)) {
++			if (lp_done)
++				continue;
++			lp_done = true;
++		} else {
++			if (perf_done)
++				continue;
++			perf_done = true;
++		}
++		cpufreq_update_policy(cpu);
++	}
++	put_online_cpus();
++}
++
++static void __cpu_input_boost_kick(struct boost_drv *b)
++{
++	unsigned int duration = input_boost_duration;
++
++	if (!duration)
++		return;
++
++	set_boost_bit(b, INPUT_BOOST);
++	wake_up(&b->boost_waitq);
++	mod_delayed_work(system_unbound_wq, &b->input_unboost,
++			 msecs_to_jiffies(duration));
++}
++
++static void input_unboost_worker(struct work_struct *work)
++{
++	struct boost_drv *b =
++		container_of(to_delayed_work(work), typeof(*b), input_unboost);
++
++	clear_boost_bit(b, INPUT_BOOST);
++	wake_up(&b->boost_waitq);
++}
++
++static int cpu_boost_thread(void *data)
++{
++	static const struct sched_param sched_max_rt_prio = {
++		.sched_priority = MAX_RT_PRIO - 1
++	};
++	struct boost_drv *b = data;
++	u32 old_state = 0;
++
++	sched_setscheduler_nocheck(current, SCHED_FIFO, &sched_max_rt_prio);
++
++	while (!kthread_should_stop()) {
++		u32 curr_state = 0;
++
++		wait_event_interruptible(b->boost_waitq,
++			(curr_state = get_boost_state(b)) != old_state ||
++			kthread_should_stop());
++
++		old_state = curr_state;
++		update_online_cpu_policy();
++	}
++
++	return 0;
++}
++
++static int cpu_notifier_cb(struct notifier_block *nb,
++	unsigned long action, void *data)
++{
++	struct boost_drv *b = container_of(nb, typeof(*b), cpu_notif);
++	struct cpufreq_policy *policy = data;
++	u32 freq;
++
++	if (action != CPUFREQ_ADJUST)
++		return NOTIFY_OK;
++
++	/*
++	 * Only ever raise policy->min, never lower it, so that a minimum set
++	 * by the user (scaling_min_freq) or by thermal limits is preserved.
++	 * The boost frequency is capped at policy->max.
++	 */
++	if (get_boost_state(b) & INPUT_BOOST)
++		freq = get_input_boost_freq(policy);
++	else
++		freq = get_floor_freq(policy);
++
++	if (freq > policy->min)
++		policy->min = freq;
++
++	return NOTIFY_OK;
++}
++
++static void cpu_input_boost_input_event(struct input_handle *handle,
++	unsigned int type, unsigned int code, int value)
++{
++	struct boost_drv *b = handle->handler->private;
++
++	__cpu_input_boost_kick(b);
++}
++
++static int cpu_input_boost_input_connect(struct input_handler *handler,
++	struct input_dev *dev, const struct input_device_id *id)
++{
++	struct input_handle *handle;
++	int ret;
++
++	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
++	if (!handle)
++		return -ENOMEM;
++
++	handle->dev = dev;
++	handle->handler = handler;
++	handle->name = "cpu_input_boost_handle";
++
++	ret = input_register_handle(handle);
++	if (ret)
++		goto free_handle;
++
++	ret = input_open_device(handle);
++	if (ret)
++		goto unregister_handle;
++
++	return 0;
++
++unregister_handle:
++	input_unregister_handle(handle);
++free_handle:
++	kfree(handle);
++	return ret;
++}
++
++static void cpu_input_boost_input_disconnect(struct input_handle *handle)
++{
++	input_close_device(handle);
++	input_unregister_handle(handle);
++	kfree(handle);
++}
++
++static const struct input_device_id cpu_input_boost_ids[] = {
++	/* Multi-touch touchscreen */
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
++			INPUT_DEVICE_ID_MATCH_ABSBIT,
++		.evbit = { BIT_MASK(EV_ABS) },
++		.absbit = { [BIT_WORD(ABS_MT_POSITION_X)] =
++			BIT_MASK(ABS_MT_POSITION_X) |
++			BIT_MASK(ABS_MT_POSITION_Y) },
++	},
++	/* Touchpad */
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_KEYBIT |
++			INPUT_DEVICE_ID_MATCH_ABSBIT,
++		.keybit = { [BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH) },
++		.absbit = { [BIT_WORD(ABS_X)] =
++			BIT_MASK(ABS_X) | BIT_MASK(ABS_Y) },
++	},
++	/* Keypad */
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT,
++		.evbit = { BIT_MASK(EV_KEY) },
++	},
++	{ }
++};
++
++static struct input_handler cpu_input_boost_input_handler = {
++	.event		= cpu_input_boost_input_event,
++	.connect	= cpu_input_boost_input_connect,
++	.disconnect	= cpu_input_boost_input_disconnect,
++	.name		= "cpu_input_boost_handler",
++	.id_table	= cpu_input_boost_ids
++};
++
++static int __init cpu_input_boost_init(void)
++{
++	struct task_struct *boost_thread;
++	struct boost_drv *b;
++	int ret;
++
++	b = kzalloc(sizeof(*b), GFP_KERNEL);
++	if (!b)
++		return -ENOMEM;
++
++	INIT_DELAYED_WORK(&b->input_unboost, input_unboost_worker);
++	init_waitqueue_head(&b->boost_waitq);
++	atomic_set(&b->state, 0);
++
++	b->cpu_notif.notifier_call = cpu_notifier_cb;
++	ret = cpufreq_register_notifier(&b->cpu_notif, CPUFREQ_POLICY_NOTIFIER);
++	if (ret) {
++		pr_err("Failed to register cpufreq notifier, err: %d\n", ret);
++		goto free_b;
++	}
++
++	cpu_input_boost_input_handler.private = b;
++	ret = input_register_handler(&cpu_input_boost_input_handler);
++	if (ret) {
++		pr_err("Failed to register input handler, err: %d\n", ret);
++		goto unregister_cpu_notif;
++	}
++
++	boost_thread = kthread_run(cpu_boost_thread, b, "cpu_boostd");
++	if (IS_ERR(boost_thread)) {
++		pr_err("Failed to start CPU boost thread, err: %ld\n",
++		       PTR_ERR(boost_thread));
++		ret = PTR_ERR(boost_thread);
++		goto unregister_handler;
++	}
++
++	return 0;
++
++unregister_handler:
++	input_unregister_handler(&cpu_input_boost_input_handler);
++unregister_cpu_notif:
++	cpufreq_unregister_notifier(&b->cpu_notif, CPUFREQ_POLICY_NOTIFIER);
++free_b:
++	kfree(b);
++	return ret;
++}
++late_initcall(cpu_input_boost_init);
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 3a19e437d..5c5e7cb6d 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -637,6 +637,17 @@ config RTMV20
+ 	help
+ 	  Say Y here if you want to support Ricktek RTMV2.0 device.
+ 
++config NTSYNC
++	tristate "NT synchronization primitive emulation"
++	help
++	  This module provides kernel support for emulation of Windows NT
++	  synchronization primitives. It is not a hardware driver.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called ntsync.
++
++	  If unsure, say N.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 0e7242790..9d54ab12e 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -81,3 +81,4 @@ obj-$(CONFIG_FPR_FPC)		+= fpr_FingerprintCard/
+ obj-y                           += qrc/
+ obj-$(CONFIG_KINECTICS_XR_NORDIC) += kxrctrl/
+ obj-$(CONFIG_BATTERY_SAVER)	+= battery_saver/
++obj-$(CONFIG_NTSYNC)		+= ntsync.o
+diff --git a/drivers/misc/ntsync.c b/drivers/misc/ntsync.c
+new file mode 100644
+index 000000000..0df8ff812
+--- /dev/null
++++ b/drivers/misc/ntsync.c
+@@ -0,0 +1,1248 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ntsync.c - Kernel driver for NT synchronization primitives
++ *
++ * Copyright (C) 2024 Elizabeth Figura <zfigura@codeweavers.com>
++ */
++
++#include <linux/anon_inodes.h>
++#include <linux/atomic.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/hrtimer.h>
++#include <linux/ktime.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/overflow.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/uaccess.h>
++#include <uapi/linux/ntsync.h>
++
++#define NTSYNC_NAME	"ntsync"
++
++enum ntsync_type {
++	NTSYNC_TYPE_SEM,
++	NTSYNC_TYPE_MUTEX,
++	NTSYNC_TYPE_EVENT,
++};
++
++/*
++ * Individual synchronization primitives are represented by
++ * struct ntsync_obj, and each primitive is backed by a file.
++ *
++ * The whole namespace is represented by a struct ntsync_device also
++ * backed by a file.
++ *
++ * Both rely on struct file for reference counting. Individual
++ * ntsync_obj objects take a reference to the device when created.
++ * Wait operations take a reference to each object being waited on for
++ * the duration of the wait.
++ */
++
++/*
++ * This tree's include/linux/lockdep.h has neither lockdep_assert() nor
++ * LOCK_STATE_NOT_HELD, so provide them locally rather than touching the
++ * shared lockdep header.
++ */
++#ifndef LOCK_STATE_NOT_HELD
++#define LOCK_STATE_NOT_HELD	0
++#endif
++
++#ifndef lockdep_assert
++#ifdef CONFIG_LOCKDEP
++#define lockdep_assert(cond)	\
++	do { WARN_ON(debug_locks && !(cond)); } while (0)
++#else
++#define lockdep_assert(cond)	do { } while (0)
++#endif
++#endif
++
++static inline ktime_t timens_ktime_to_host(clockid_t which_clock, ktime_t kt)
++{
++	return kt;
++}
++
++struct ntsync_obj {
++	spinlock_t lock;
++	int dev_locked;
++
++	enum ntsync_type type;
++
++	struct file *file;
++	struct ntsync_device *dev;
++
++	/* The following fields are protected by the object lock. */
++	union {
++		struct {
++			__u32 count;
++			__u32 max;
++		} sem;
++		struct {
++			__u32 count;
++			pid_t owner;
++			bool ownerdead;
++		} mutex;
++		struct {
++			bool manual;
++			bool signaled;
++		} event;
++	} u;
++
++	/*
++	 * any_waiters is protected by the object lock, but all_waiters is
++	 * protected by the device wait_all_lock.
++	 */
++	struct list_head any_waiters;
++	struct list_head all_waiters;
++
++	/*
++	 * Hint describing how many tasks are queued on this object in a
++	 * wait-all operation.
++	 *
++	 * Any time we do a wake, we may need to wake "all" waiters as well as
++	 * "any" waiters. In order to atomically wake "all" waiters, we must
++	 * lock all of the objects, and that means grabbing the wait_all_lock
++	 * below (and, due to lock ordering rules, before locking this object).
++	 * However, wait-all is a rare operation, and grabbing the wait-all
++	 * lock for every wake would create unnecessary contention.
++	 * Therefore we first check whether all_hint is zero, and, if it is,
++	 * we skip trying to wake "all" waiters.
++	 *
++	 * Since wait requests must originate from user-space threads, we're
++	 * limited here by PID_MAX_LIMIT, so there's no risk of overflow.
++	 */
++	atomic_t all_hint;
++};
++
++struct ntsync_q_entry {
++	struct list_head node;
++	struct ntsync_q *q;
++	struct ntsync_obj *obj;
++	__u32 index;
++};
++
++struct ntsync_q {
++	struct task_struct *task;
++	__u32 owner;
++
++	/*
++	 * Protected via atomic_try_cmpxchg(). Only the thread that wins the
++	 * compare-and-swap may actually change object states and wake this
++	 * task.
++	 */
++	atomic_t signaled;
++
++	bool all;
++	bool ownerdead;
++	__u32 count;
++	struct ntsync_q_entry entries[];
++};
++
++struct ntsync_device {
++	/*
++	 * Wait-all operations must atomically grab all objects, and be totally
++	 * ordered with respect to each other and wait-any operations.
++	 * If one thread is trying to acquire several objects, another thread
++	 * cannot touch the object at the same time.
++	 *
++	 * This device-wide lock is used to serialize wait-for-all
++	 * operations, and operations on an object that is involved in a
++	 * wait-for-all.
++	 */
++	struct mutex wait_all_lock;
++
++	struct file *file;
++};
++
++/*
++ * Single objects are locked using obj->lock.
++ *
++ * Multiple objects are 'locked' while holding dev->wait_all_lock.
++ * In this case however, individual objects are not locked by holding
++ * obj->lock, but by setting obj->dev_locked.
++ *
++ * This means that in order to lock a single object, the sequence is slightly
++ * more complicated than usual. Specifically it needs to check obj->dev_locked
++ * after acquiring obj->lock, if set, it needs to drop the lock and acquire
++ * dev->wait_all_lock in order to serialize against the multi-object operation.
++ */
++
++static void dev_lock_obj(struct ntsync_device *dev, struct ntsync_obj *obj)
++{
++	lockdep_assert_held(&dev->wait_all_lock);
++	lockdep_assert(obj->dev == dev);
++	spin_lock(&obj->lock);
++	/*
++	 * By setting obj->dev_locked inside obj->lock, it is ensured that
++	 * anyone holding obj->lock must see the value.
++	 */
++	obj->dev_locked = 1;
++	spin_unlock(&obj->lock);
++}
++
++static void dev_unlock_obj(struct ntsync_device *dev, struct ntsync_obj *obj)
++{
++	lockdep_assert_held(&dev->wait_all_lock);
++	lockdep_assert(obj->dev == dev);
++	spin_lock(&obj->lock);
++	obj->dev_locked = 0;
++	spin_unlock(&obj->lock);
++}
++
++static void obj_lock(struct ntsync_obj *obj)
++{
++	struct ntsync_device *dev = obj->dev;
++
++	for (;;) {
++		spin_lock(&obj->lock);
++		if (likely(!obj->dev_locked))
++			break;
++
++		spin_unlock(&obj->lock);
++		mutex_lock(&dev->wait_all_lock);
++		spin_lock(&obj->lock);
++		/*
++		 * obj->dev_locked should be set and released under the same
++		 * wait_all_lock section, since we now own this lock, it should
++		 * be clear.
++		 */
++		lockdep_assert(!obj->dev_locked);
++		spin_unlock(&obj->lock);
++		mutex_unlock(&dev->wait_all_lock);
++	}
++}
++
++static void obj_unlock(struct ntsync_obj *obj)
++{
++	spin_unlock(&obj->lock);
++}
++
++static bool ntsync_lock_obj(struct ntsync_device *dev, struct ntsync_obj *obj)
++{
++	bool all;
++
++	obj_lock(obj);
++	all = atomic_read(&obj->all_hint);
++	if (unlikely(all)) {
++		obj_unlock(obj);
++		mutex_lock(&dev->wait_all_lock);
++		dev_lock_obj(dev, obj);
++	}
++
++	return all;
++}
++
++static void ntsync_unlock_obj(struct ntsync_device *dev, struct ntsync_obj *obj, bool all)
++{
++	if (all) {
++		dev_unlock_obj(dev, obj);
++		mutex_unlock(&dev->wait_all_lock);
++	} else {
++		obj_unlock(obj);
++	}
++}
++
++#define ntsync_assert_held(obj) \
++	lockdep_assert((lockdep_is_held(&(obj)->lock) != LOCK_STATE_NOT_HELD) || \
++		       ((lockdep_is_held(&(obj)->dev->wait_all_lock) != LOCK_STATE_NOT_HELD) && \
++			(obj)->dev_locked))
++
++static bool is_signaled(struct ntsync_obj *obj, __u32 owner)
++{
++	ntsync_assert_held(obj);
++
++	switch (obj->type) {
++	case NTSYNC_TYPE_SEM:
++		return !!obj->u.sem.count;
++	case NTSYNC_TYPE_MUTEX:
++		if (obj->u.mutex.owner && obj->u.mutex.owner != owner)
++			return false;
++		return obj->u.mutex.count < UINT_MAX;
++	case NTSYNC_TYPE_EVENT:
++		return obj->u.event.signaled;
++	}
++
++	WARN(1, "bad object type %#x\n", obj->type);
++	return false;
++}
++
++/*
++ * "locked_obj" is an optional pointer to an object which is already locked and
++ * should not be locked again. This is necessary so that changing an object's
++ * state and waking it can be a single atomic operation.
++ */
++static void try_wake_all(struct ntsync_device *dev, struct ntsync_q *q,
++			 struct ntsync_obj *locked_obj)
++{
++	__u32 count = q->count;
++	bool can_wake = true;
++	int signaled = -1;
++	__u32 i;
++
++	lockdep_assert_held(&dev->wait_all_lock);
++	if (locked_obj)
++		lockdep_assert(locked_obj->dev_locked);
++
++	for (i = 0; i < count; i++) {
++		if (q->entries[i].obj != locked_obj)
++			dev_lock_obj(dev, q->entries[i].obj);
++	}
++
++	for (i = 0; i < count; i++) {
++		if (!is_signaled(q->entries[i].obj, q->owner)) {
++			can_wake = false;
++			break;
++		}
++	}
++
++	if (can_wake && atomic_try_cmpxchg(&q->signaled, &signaled, 0)) {
++		for (i = 0; i < count; i++) {
++			struct ntsync_obj *obj = q->entries[i].obj;
++
++			switch (obj->type) {
++			case NTSYNC_TYPE_SEM:
++				obj->u.sem.count--;
++				break;
++			case NTSYNC_TYPE_MUTEX:
++				if (obj->u.mutex.ownerdead)
++					q->ownerdead = true;
++				obj->u.mutex.ownerdead = false;
++				obj->u.mutex.count++;
++				obj->u.mutex.owner = q->owner;
++				break;
++			case NTSYNC_TYPE_EVENT:
++				if (!obj->u.event.manual)
++					obj->u.event.signaled = false;
++				break;
++			}
++		}
++		wake_up_process(q->task);
++	}
++
++	for (i = 0; i < count; i++) {
++		if (q->entries[i].obj != locked_obj)
++			dev_unlock_obj(dev, q->entries[i].obj);
++	}
++}
++
++static void try_wake_all_obj(struct ntsync_device *dev, struct ntsync_obj *obj)
++{
++	struct ntsync_q_entry *entry;
++
++	lockdep_assert_held(&dev->wait_all_lock);
++	lockdep_assert(obj->dev_locked);
++
++	list_for_each_entry(entry, &obj->all_waiters, node)
++		try_wake_all(dev, entry->q, obj);
++}
++
++static void try_wake_any_sem(struct ntsync_obj *sem)
++{
++	struct ntsync_q_entry *entry;
++
++	ntsync_assert_held(sem);
++	lockdep_assert(sem->type == NTSYNC_TYPE_SEM);
++
++	list_for_each_entry(entry, &sem->any_waiters, node) {
++		struct ntsync_q *q = entry->q;
++		int signaled = -1;
++
++		if (!sem->u.sem.count)
++			break;
++
++		if (atomic_try_cmpxchg(&q->signaled, &signaled, entry->index)) {
++			sem->u.sem.count--;
++			wake_up_process(q->task);
++		}
++	}
++}
++
++static void try_wake_any_mutex(struct ntsync_obj *mutex)
++{
++	struct ntsync_q_entry *entry;
++
++	ntsync_assert_held(mutex);
++	lockdep_assert(mutex->type == NTSYNC_TYPE_MUTEX);
++
++	list_for_each_entry(entry, &mutex->any_waiters, node) {
++		struct ntsync_q *q = entry->q;
++		int signaled = -1;
++
++		if (mutex->u.mutex.count == UINT_MAX)
++			break;
++		if (mutex->u.mutex.owner && mutex->u.mutex.owner != q->owner)
++			continue;
++
++		if (atomic_try_cmpxchg(&q->signaled, &signaled, entry->index)) {
++			if (mutex->u.mutex.ownerdead)
++				q->ownerdead = true;
++			mutex->u.mutex.ownerdead = false;
++			mutex->u.mutex.count++;
++			mutex->u.mutex.owner = q->owner;
++			wake_up_process(q->task);
++		}
++	}
++}
++
++static void try_wake_any_event(struct ntsync_obj *event)
++{
++	struct ntsync_q_entry *entry;
++
++	ntsync_assert_held(event);
++	lockdep_assert(event->type == NTSYNC_TYPE_EVENT);
++
++	list_for_each_entry(entry, &event->any_waiters, node) {
++		struct ntsync_q *q = entry->q;
++		int signaled = -1;
++
++		if (!event->u.event.signaled)
++			break;
++
++		if (atomic_try_cmpxchg(&q->signaled, &signaled, entry->index)) {
++			if (!event->u.event.manual)
++				event->u.event.signaled = false;
++			wake_up_process(q->task);
++		}
++	}
++}
++
++/*
++ * Actually change the semaphore state, returning -EOVERFLOW if it is made
++ * invalid.
++ */
++static int release_sem_state(struct ntsync_obj *sem, __u32 count)
++{
++	__u32 sum;
++
++	ntsync_assert_held(sem);
++
++	if (check_add_overflow(sem->u.sem.count, count, &sum) ||
++	    sum > sem->u.sem.max)
++		return -EOVERFLOW;
++
++	sem->u.sem.count = sum;
++	return 0;
++}
++
++static int ntsync_sem_release(struct ntsync_obj *sem, void __user *argp)
++{
++	struct ntsync_device *dev = sem->dev;
++	__u32 __user *user_args = argp;
++	__u32 prev_count;
++	__u32 args;
++	bool all;
++	int ret;
++
++	if (copy_from_user(&args, argp, sizeof(args)))
++		return -EFAULT;
++
++	if (sem->type != NTSYNC_TYPE_SEM)
++		return -EINVAL;
++
++	all = ntsync_lock_obj(dev, sem);
++
++	prev_count = sem->u.sem.count;
++	ret = release_sem_state(sem, args);
++	if (!ret) {
++		if (all)
++			try_wake_all_obj(dev, sem);
++		try_wake_any_sem(sem);
++	}
++
++	ntsync_unlock_obj(dev, sem, all);
++
++	if (!ret && put_user(prev_count, user_args))
++		ret = -EFAULT;
++
++	return ret;
++}
++
++/*
++ * Actually change the mutex state, returning -EPERM if not the owner.
++ */
++static int unlock_mutex_state(struct ntsync_obj *mutex,
++			      const struct ntsync_mutex_args *args)
++{
++	ntsync_assert_held(mutex);
++
++	if (mutex->u.mutex.owner != args->owner)
++		return -EPERM;
++
++	if (!--mutex->u.mutex.count)
++		mutex->u.mutex.owner = 0;
++	return 0;
++}
++
++static int ntsync_mutex_unlock(struct ntsync_obj *mutex, void __user *argp)
++{
++	struct ntsync_mutex_args __user *user_args = argp;
++	struct ntsync_device *dev = mutex->dev;
++	struct ntsync_mutex_args args;
++	__u32 prev_count;
++	bool all;
++	int ret;
++
++	if (copy_from_user(&args, argp, sizeof(args)))
++		return -EFAULT;
++	if (!args.owner)
++		return -EINVAL;
++
++	if (mutex->type != NTSYNC_TYPE_MUTEX)
++		return -EINVAL;
++
++	all = ntsync_lock_obj(dev, mutex);
++
++	prev_count = mutex->u.mutex.count;
++	ret = unlock_mutex_state(mutex, &args);
++	if (!ret) {
++		if (all)
++			try_wake_all_obj(dev, mutex);
++		try_wake_any_mutex(mutex);
++	}
++
++	ntsync_unlock_obj(dev, mutex, all);
++
++	if (!ret && put_user(prev_count, &user_args->count))
++		ret = -EFAULT;
++
++	return ret;
++}
++
++/*
++ * Actually change the mutex state to mark its owner as dead,
++ * returning -EPERM if not the owner.
++ */
++static int kill_mutex_state(struct ntsync_obj *mutex, __u32 owner)
++{
++	ntsync_assert_held(mutex);
++
++	if (mutex->u.mutex.owner != owner)
++		return -EPERM;
++
++	mutex->u.mutex.ownerdead = true;
++	mutex->u.mutex.owner = 0;
++	mutex->u.mutex.count = 0;
++	return 0;
++}
++
++static int ntsync_mutex_kill(struct ntsync_obj *mutex, void __user *argp)
++{
++	struct ntsync_device *dev = mutex->dev;
++	__u32 owner;
++	bool all;
++	int ret;
++
++	if (get_user(owner, (__u32 __user *)argp))
++		return -EFAULT;
++	if (!owner)
++		return -EINVAL;
++
++	if (mutex->type != NTSYNC_TYPE_MUTEX)
++		return -EINVAL;
++
++	all = ntsync_lock_obj(dev, mutex);
++
++	ret = kill_mutex_state(mutex, owner);
++	if (!ret) {
++		if (all)
++			try_wake_all_obj(dev, mutex);
++		try_wake_any_mutex(mutex);
++	}
++
++	ntsync_unlock_obj(dev, mutex, all);
++
++	return ret;
++}
++
++static int ntsync_event_set(struct ntsync_obj *event, void __user *argp, bool pulse)
++{
++	struct ntsync_device *dev = event->dev;
++	__u32 prev_state;
++	bool all;
++
++	if (event->type != NTSYNC_TYPE_EVENT)
++		return -EINVAL;
++
++	all = ntsync_lock_obj(dev, event);
++
++	prev_state = event->u.event.signaled;
++	event->u.event.signaled = true;
++	if (all)
++		try_wake_all_obj(dev, event);
++	try_wake_any_event(event);
++	if (pulse)
++		event->u.event.signaled = false;
++
++	ntsync_unlock_obj(dev, event, all);
++
++	if (put_user(prev_state, (__u32 __user *)argp))
++		return -EFAULT;
++
++	return 0;
++}
++
++static int ntsync_event_reset(struct ntsync_obj *event, void __user *argp)
++{
++	struct ntsync_device *dev = event->dev;
++	__u32 prev_state;
++	bool all;
++
++	if (event->type != NTSYNC_TYPE_EVENT)
++		return -EINVAL;
++
++	all = ntsync_lock_obj(dev, event);
++
++	prev_state = event->u.event.signaled;
++	event->u.event.signaled = false;
++
++	ntsync_unlock_obj(dev, event, all);
++
++	if (put_user(prev_state, (__u32 __user *)argp))
++		return -EFAULT;
++
++	return 0;
++}
++
++static int ntsync_sem_read(struct ntsync_obj *sem, void __user *argp)
++{
++	struct ntsync_sem_args __user *user_args = argp;
++	struct ntsync_device *dev = sem->dev;
++	struct ntsync_sem_args args;
++	bool all;
++
++	if (sem->type != NTSYNC_TYPE_SEM)
++		return -EINVAL;
++
++	all = ntsync_lock_obj(dev, sem);
++
++	args.count = sem->u.sem.count;
++	args.max = sem->u.sem.max;
++
++	ntsync_unlock_obj(dev, sem, all);
++
++	if (copy_to_user(user_args, &args, sizeof(args)))
++		return -EFAULT;
++	return 0;
++}
++
++static int ntsync_mutex_read(struct ntsync_obj *mutex, void __user *argp)
++{
++	struct ntsync_mutex_args __user *user_args = argp;
++	struct ntsync_device *dev = mutex->dev;
++	struct ntsync_mutex_args args;
++	bool all;
++	int ret;
++
++	if (mutex->type != NTSYNC_TYPE_MUTEX)
++		return -EINVAL;
++
++	all = ntsync_lock_obj(dev, mutex);
++
++	args.count = mutex->u.mutex.count;
++	args.owner = mutex->u.mutex.owner;
++	ret = mutex->u.mutex.ownerdead ? -EOWNERDEAD : 0;
++
++	ntsync_unlock_obj(dev, mutex, all);
++
++	if (copy_to_user(user_args, &args, sizeof(args)))
++		return -EFAULT;
++	return ret;
++}
++
++static int ntsync_event_read(struct ntsync_obj *event, void __user *argp)
++{
++	struct ntsync_event_args __user *user_args = argp;
++	struct ntsync_device *dev = event->dev;
++	struct ntsync_event_args args;
++	bool all;
++
++	if (event->type != NTSYNC_TYPE_EVENT)
++		return -EINVAL;
++
++	all = ntsync_lock_obj(dev, event);
++
++	args.manual = event->u.event.manual;
++	args.signaled = event->u.event.signaled;
++
++	ntsync_unlock_obj(dev, event, all);
++
++	if (copy_to_user(user_args, &args, sizeof(args)))
++		return -EFAULT;
++	return 0;
++}
++
++static void ntsync_free_obj(struct ntsync_obj *obj)
++{
++	fput(obj->dev->file);
++	kfree(obj);
++}
++
++static int ntsync_obj_release(struct inode *inode, struct file *file)
++{
++	ntsync_free_obj(file->private_data);
++	return 0;
++}
++
++static long ntsync_obj_ioctl(struct file *file, unsigned int cmd,
++			     unsigned long parm)
++{
++	struct ntsync_obj *obj = file->private_data;
++	void __user *argp = (void __user *)parm;
++
++	switch (cmd) {
++	case NTSYNC_IOC_SEM_RELEASE:
++		return ntsync_sem_release(obj, argp);
++	case NTSYNC_IOC_SEM_READ:
++		return ntsync_sem_read(obj, argp);
++	case NTSYNC_IOC_MUTEX_UNLOCK:
++		return ntsync_mutex_unlock(obj, argp);
++	case NTSYNC_IOC_MUTEX_KILL:
++		return ntsync_mutex_kill(obj, argp);
++	case NTSYNC_IOC_MUTEX_READ:
++		return ntsync_mutex_read(obj, argp);
++	case NTSYNC_IOC_EVENT_SET:
++		return ntsync_event_set(obj, argp, false);
++	case NTSYNC_IOC_EVENT_RESET:
++		return ntsync_event_reset(obj, argp);
++	case NTSYNC_IOC_EVENT_PULSE:
++		return ntsync_event_set(obj, argp, true);
++	case NTSYNC_IOC_EVENT_READ:
++		return ntsync_event_read(obj, argp);
++	default:
++		return -ENOIOCTLCMD;
++	}
++}
++
++static const struct file_operations ntsync_obj_fops = {
++	.owner		= THIS_MODULE,
++	.release	= ntsync_obj_release,
++	.unlocked_ioctl	= ntsync_obj_ioctl,
++	.compat_ioctl	= compat_ptr_ioctl,
++	.llseek = no_llseek,
++};
++
++static struct ntsync_obj *ntsync_alloc_obj(struct ntsync_device *dev,
++					   enum ntsync_type type)
++{
++	struct ntsync_obj *obj;
++
++	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
++	if (!obj)
++		return NULL;
++	obj->type = type;
++	obj->dev = dev;
++	get_file(dev->file);
++	spin_lock_init(&obj->lock);
++	INIT_LIST_HEAD(&obj->any_waiters);
++	INIT_LIST_HEAD(&obj->all_waiters);
++	atomic_set(&obj->all_hint, 0);
++
++	return obj;
++}
++
++static int ntsync_obj_get_fd(struct ntsync_obj *obj)
++{
++	int fd;
++	struct file *file;
++
++	fd = get_unused_fd_flags(O_CLOEXEC);
++	if (fd < 0)
++		return fd;
++
++	file = anon_inode_getfile("ntsync", &ntsync_obj_fops, obj, O_RDWR);
++	if (IS_ERR(file)) {
++		put_unused_fd(fd);
++		return PTR_ERR(file);
++	}
++
++	obj->file = file;
++	fd_install(fd, file);
++
++	return fd;
++}
++
++static int ntsync_create_sem(struct ntsync_device *dev, void __user *argp)
++{
++	struct ntsync_sem_args args;
++	struct ntsync_obj *sem;
++	int fd;
++
++	if (copy_from_user(&args, argp, sizeof(args)))
++		return -EFAULT;
++
++	if (args.count > args.max)
++		return -EINVAL;
++
++	sem = ntsync_alloc_obj(dev, NTSYNC_TYPE_SEM);
++	if (!sem)
++		return -ENOMEM;
++	sem->u.sem.count = args.count;
++	sem->u.sem.max = args.max;
++	fd = ntsync_obj_get_fd(sem);
++	if (fd < 0)
++		ntsync_free_obj(sem);
++
++	return fd;
++}
++
++static int ntsync_create_mutex(struct ntsync_device *dev, void __user *argp)
++{
++	struct ntsync_mutex_args args;
++	struct ntsync_obj *mutex;
++	int fd;
++
++	if (copy_from_user(&args, argp, sizeof(args)))
++		return -EFAULT;
++
++	if (!args.owner != !args.count)
++		return -EINVAL;
++
++	mutex = ntsync_alloc_obj(dev, NTSYNC_TYPE_MUTEX);
++	if (!mutex)
++		return -ENOMEM;
++	mutex->u.mutex.count = args.count;
++	mutex->u.mutex.owner = args.owner;
++	fd = ntsync_obj_get_fd(mutex);
++	if (fd < 0)
++		ntsync_free_obj(mutex);
++
++	return fd;
++}
++
++static int ntsync_create_event(struct ntsync_device *dev, void __user *argp)
++{
++	struct ntsync_event_args args;
++	struct ntsync_obj *event;
++	int fd;
++
++	if (copy_from_user(&args, argp, sizeof(args)))
++		return -EFAULT;
++
++	event = ntsync_alloc_obj(dev, NTSYNC_TYPE_EVENT);
++	if (!event)
++		return -ENOMEM;
++	event->u.event.manual = args.manual;
++	event->u.event.signaled = args.signaled;
++	fd = ntsync_obj_get_fd(event);
++	if (fd < 0)
++		ntsync_free_obj(event);
++
++	return fd;
++}
++
++static struct ntsync_obj *get_obj(struct ntsync_device *dev, int fd)
++{
++	struct file *file = fget(fd);
++	struct ntsync_obj *obj;
++
++	if (!file)
++		return NULL;
++
++	if (file->f_op != &ntsync_obj_fops) {
++		fput(file);
++		return NULL;
++	}
++
++	obj = file->private_data;
++	if (obj->dev != dev) {
++		fput(file);
++		return NULL;
++	}
++
++	return obj;
++}
++
++static void put_obj(struct ntsync_obj *obj)
++{
++	fput(obj->file);
++}
++
++static int ntsync_schedule(const struct ntsync_q *q, const struct ntsync_wait_args *args)
++{
++	ktime_t timeout = ns_to_ktime(args->timeout);
++	clockid_t clock = CLOCK_MONOTONIC;
++	ktime_t *timeout_ptr;
++	int ret = 0;
++
++	timeout_ptr = (args->timeout == U64_MAX ? NULL : &timeout);
++
++	if (args->flags & NTSYNC_WAIT_REALTIME)
++		clock = CLOCK_REALTIME;
++	else
++		timeout = timens_ktime_to_host(clock, timeout);
++
++	do {
++		if (signal_pending(current)) {
++			ret = -ERESTARTSYS;
++			break;
++		}
++
++		set_current_state(TASK_INTERRUPTIBLE);
++		if (atomic_read(&q->signaled) != -1) {
++			ret = 0;
++			break;
++		}
++		ret = schedule_hrtimeout_range_clock(timeout_ptr, 0, HRTIMER_MODE_ABS, clock);
++	} while (ret < 0);
++	__set_current_state(TASK_RUNNING);
++
++	return ret;
++}
++
++/*
++ * Allocate and initialize the ntsync_q structure, but do not queue us yet.
++ */
++static int setup_wait(struct ntsync_device *dev,
++		      const struct ntsync_wait_args *args, bool all,
++		      struct ntsync_q **ret_q)
++{
++	int fds[NTSYNC_MAX_WAIT_COUNT + 1];
++	const __u32 count = args->count;
++	size_t size = array_size(count, sizeof(fds[0]));
++	struct ntsync_q *q;
++	__u32 total_count;
++	__u32 i, j;
++
++	if (args->pad || (args->flags & ~NTSYNC_WAIT_REALTIME))
++		return -EINVAL;
++
++	if (size >= sizeof(fds))
++		return -EINVAL;
++
++	total_count = count;
++	if (args->alert)
++		total_count++;
++
++	if (copy_from_user(fds, u64_to_user_ptr(args->objs), size))
++		return -EFAULT;
++	if (args->alert)
++		fds[count] = args->alert;
++
++	q = kmalloc(struct_size(q, entries, total_count), GFP_KERNEL);
++	if (!q)
++		return -ENOMEM;
++	q->task = current;
++	q->owner = args->owner;
++	atomic_set(&q->signaled, -1);
++	q->all = all;
++	q->ownerdead = false;
++	q->count = count;
++
++	for (i = 0; i < total_count; i++) {
++		struct ntsync_q_entry *entry = &q->entries[i];
++		struct ntsync_obj *obj = get_obj(dev, fds[i]);
++
++		if (!obj)
++			goto err;
++
++		if (all) {
++			/* Check that the objects are all distinct. */
++			for (j = 0; j < i; j++) {
++				if (obj == q->entries[j].obj) {
++					put_obj(obj);
++					goto err;
++				}
++			}
++		}
++
++		entry->obj = obj;
++		entry->q = q;
++		entry->index = i;
++	}
++
++	*ret_q = q;
++	return 0;
++
++err:
++	for (j = 0; j < i; j++)
++		put_obj(q->entries[j].obj);
++	kfree(q);
++	return -EINVAL;
++}
++
++static void try_wake_any_obj(struct ntsync_obj *obj)
++{
++	switch (obj->type) {
++	case NTSYNC_TYPE_SEM:
++		try_wake_any_sem(obj);
++		break;
++	case NTSYNC_TYPE_MUTEX:
++		try_wake_any_mutex(obj);
++		break;
++	case NTSYNC_TYPE_EVENT:
++		try_wake_any_event(obj);
++		break;
++	}
++}
++
++static int ntsync_wait_any(struct ntsync_device *dev, void __user *argp)
++{
++	struct ntsync_wait_args args;
++	__u32 i, total_count;
++	struct ntsync_q *q;
++	int signaled;
++	bool all;
++	int ret;
++
++	if (copy_from_user(&args, argp, sizeof(args)))
++		return -EFAULT;
++
++	ret = setup_wait(dev, &args, false, &q);
++	if (ret < 0)
++		return ret;
++
++	total_count = args.count;
++	if (args.alert)
++		total_count++;
++
++	/* queue ourselves */
++
++	for (i = 0; i < total_count; i++) {
++		struct ntsync_q_entry *entry = &q->entries[i];
++		struct ntsync_obj *obj = entry->obj;
++
++		all = ntsync_lock_obj(dev, obj);
++		list_add_tail(&entry->node, &obj->any_waiters);
++		ntsync_unlock_obj(dev, obj, all);
++	}
++
++	/*
++	 * Check if we are already signaled.
++	 *
++	 * Note that the API requires that normal objects are checked before
++	 * the alert event. Hence we queue the alert event last, and check
++	 * objects in order.
++	 */
++
++	for (i = 0; i < total_count; i++) {
++		struct ntsync_obj *obj = q->entries[i].obj;
++
++		if (atomic_read(&q->signaled) != -1)
++			break;
++
++		all = ntsync_lock_obj(dev, obj);
++		try_wake_any_obj(obj);
++		ntsync_unlock_obj(dev, obj, all);
++	}
++
++	/* sleep */
++
++	ret = ntsync_schedule(q, &args);
++
++	/* and finally, unqueue */
++
++	for (i = 0; i < total_count; i++) {
++		struct ntsync_q_entry *entry = &q->entries[i];
++		struct ntsync_obj *obj = entry->obj;
++
++		all = ntsync_lock_obj(dev, obj);
++		list_del(&entry->node);
++		ntsync_unlock_obj(dev, obj, all);
++
++		put_obj(obj);
++	}
++
++	signaled = atomic_read(&q->signaled);
++	if (signaled != -1) {
++		struct ntsync_wait_args __user *user_args = argp;
++
++		/* even if we caught a signal, we need to communicate success */
++		ret = q->ownerdead ? -EOWNERDEAD : 0;
++
++		if (put_user(signaled, &user_args->index))
++			ret = -EFAULT;
++	} else if (!ret) {
++		ret = -ETIMEDOUT;
++	}
++
++	kfree(q);
++	return ret;
++}
++
++static int ntsync_wait_all(struct ntsync_device *dev, void __user *argp)
++{
++	struct ntsync_wait_args args;
++	struct ntsync_q *q;
++	int signaled;
++	__u32 i;
++	int ret;
++
++	if (copy_from_user(&args, argp, sizeof(args)))
++		return -EFAULT;
++
++	ret = setup_wait(dev, &args, true, &q);
++	if (ret < 0)
++		return ret;
++
++	/* queue ourselves */
++
++	mutex_lock(&dev->wait_all_lock);
++
++	for (i = 0; i < args.count; i++) {
++		struct ntsync_q_entry *entry = &q->entries[i];
++		struct ntsync_obj *obj = entry->obj;
++
++		atomic_inc(&obj->all_hint);
++
++		/*
++		 * obj->all_waiters is protected by dev->wait_all_lock rather
++		 * than obj->lock, so there is no need to acquire obj->lock
++		 * here.
++		 */
++		list_add_tail(&entry->node, &obj->all_waiters);
++	}
++	if (args.alert) {
++		struct ntsync_q_entry *entry = &q->entries[args.count];
++		struct ntsync_obj *obj = entry->obj;
++
++		dev_lock_obj(dev, obj);
++		list_add_tail(&entry->node, &obj->any_waiters);
++		dev_unlock_obj(dev, obj);
++	}
++
++	/* check if we are already signaled */
++
++	try_wake_all(dev, q, NULL);
++
++	mutex_unlock(&dev->wait_all_lock);
++
++	/*
++	 * Check if the alert event is signaled, making sure to do so only
++	 * after checking if the other objects are signaled.
++	 */
++
++	if (args.alert) {
++		struct ntsync_obj *obj = q->entries[args.count].obj;
++
++		if (atomic_read(&q->signaled) == -1) {
++			bool all = ntsync_lock_obj(dev, obj);
++			try_wake_any_obj(obj);
++			ntsync_unlock_obj(dev, obj, all);
++		}
++	}
++
++	/* sleep */
++
++	ret = ntsync_schedule(q, &args);
++
++	/* and finally, unqueue */
++
++	mutex_lock(&dev->wait_all_lock);
++
++	for (i = 0; i < args.count; i++) {
++		struct ntsync_q_entry *entry = &q->entries[i];
++		struct ntsync_obj *obj = entry->obj;
++
++		/*
++		 * obj->all_waiters is protected by dev->wait_all_lock rather
++		 * than obj->lock, so there is no need to acquire it here.
++		 */
++		list_del(&entry->node);
++
++		atomic_dec(&obj->all_hint);
++
++		put_obj(obj);
++	}
++
++	mutex_unlock(&dev->wait_all_lock);
++
++	if (args.alert) {
++		struct ntsync_q_entry *entry = &q->entries[args.count];
++		struct ntsync_obj *obj = entry->obj;
++		bool all;
++
++		all = ntsync_lock_obj(dev, obj);
++		list_del(&entry->node);
++		ntsync_unlock_obj(dev, obj, all);
++
++		put_obj(obj);
++	}
++
++	signaled = atomic_read(&q->signaled);
++	if (signaled != -1) {
++		struct ntsync_wait_args __user *user_args = argp;
++
++		/* even if we caught a signal, we need to communicate success */
++		ret = q->ownerdead ? -EOWNERDEAD : 0;
++
++		if (put_user(signaled, &user_args->index))
++			ret = -EFAULT;
++	} else if (!ret) {
++		ret = -ETIMEDOUT;
++	}
++
++	kfree(q);
++	return ret;
++}
++
++static int ntsync_char_open(struct inode *inode, struct file *file)
++{
++	struct ntsync_device *dev;
++
++	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
++	if (!dev)
++		return -ENOMEM;
++
++	mutex_init(&dev->wait_all_lock);
++
++	file->private_data = dev;
++	dev->file = file;
++	return nonseekable_open(inode, file);
++}
++
++static int ntsync_char_release(struct inode *inode, struct file *file)
++{
++	struct ntsync_device *dev = file->private_data;
++
++	kfree(dev);
++
++	return 0;
++}
++
++static long ntsync_char_ioctl(struct file *file, unsigned int cmd,
++			      unsigned long parm)
++{
++	struct ntsync_device *dev = file->private_data;
++	void __user *argp = (void __user *)parm;
++
++	switch (cmd) {
++	case NTSYNC_IOC_CREATE_EVENT:
++		return ntsync_create_event(dev, argp);
++	case NTSYNC_IOC_CREATE_MUTEX:
++		return ntsync_create_mutex(dev, argp);
++	case NTSYNC_IOC_CREATE_SEM:
++		return ntsync_create_sem(dev, argp);
++	case NTSYNC_IOC_WAIT_ALL:
++		return ntsync_wait_all(dev, argp);
++	case NTSYNC_IOC_WAIT_ANY:
++		return ntsync_wait_any(dev, argp);
++	default:
++		return -ENOIOCTLCMD;
++	}
++}
++
++static const struct file_operations ntsync_fops = {
++	.owner		= THIS_MODULE,
++	.open		= ntsync_char_open,
++	.release	= ntsync_char_release,
++	.unlocked_ioctl	= ntsync_char_ioctl,
++	.compat_ioctl	= compat_ptr_ioctl,
++	.llseek = no_llseek,
++};
++
++static struct miscdevice ntsync_misc = {
++	.minor		= MISC_DYNAMIC_MINOR,
++	.name		= NTSYNC_NAME,
++	.fops		= &ntsync_fops,
++	.mode		= 0666,
++};
++
++module_misc_device(ntsync_misc);
++
++MODULE_AUTHOR("Elizabeth Figura <zfigura@codeweavers.com>");
++MODULE_DESCRIPTION("Kernel driver for NT synchronization primitives");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/power/supply/qcom/smb-lib.c b/drivers/power/supply/qcom/smb-lib.c
+index 1b1c4676e..550c40c09 100644
+--- a/drivers/power/supply/qcom/smb-lib.c
++++ b/drivers/power/supply/qcom/smb-lib.c
+@@ -11,6 +11,7 @@
+ #include <linux/qpnp/qpnp-revid.h>
+ #include <linux/irq.h>
+ #include <linux/pmic-voter.h>
++#include <linux/moduleparam.h>
+ #include "smb-lib.h"
+ #include "smb-reg.h"
+ #include "battery.h"
+@@ -2714,65 +2715,131 @@ static void smblib_reg_work(struct work_struct *work)
+ #define PD_MICRO_7P5V	7500000
+ #define PD_MICRO_8P5V	8500000
+ #define PD_MICRO_9V		9000000
++/*
++ * Optional relaxation of the charging thermal level written by userspace
++ * (thermal-engine). While the battery itself is cool, a level above
++ * therm_level_cap is treated as therm_level_cap for the ICL vote.
++ * Levels >= MAX_TEMP_LEVEL (charge disable) are never touched, and the
++ * relaxation is dropped when the battery is at or above therm_cap_batt_temp
++ * (0.1 degC units). Set therm_level_cap to -1 to turn the relaxation off.
++ * The value is re-evaluated every time userspace writes a thermal level,
++ * and immediately when either parameter below is written.
++ */
++static int therm_level_cap = 4;
++static int therm_cap_batt_temp = 400;
++static struct smb_charger *therm_cap_chg;
++
++static int smblib_therm_charging(struct smb_charger *chg);
++
++static int therm_cap_param_set(const char *val, const struct kernel_param *kp)
++{
++	struct smb_charger *chg = READ_ONCE(therm_cap_chg);
++	int rc = param_set_int(val, kp);
++
++	if (rc)
++		return rc;
++
++	/* Apply the new value now instead of waiting for the next write */
++	if (chg && chg->typec_present &&
++	    chg->system_temp_level < chg->thermal_levels)
++		smblib_therm_charging(chg);
++
++	return 0;
++}
++
++static const struct kernel_param_ops therm_cap_param_ops = {
++	.set = therm_cap_param_set,
++	.get = param_get_int,
++};
++
++module_param_cb(therm_level_cap, &therm_cap_param_ops, &therm_level_cap, 0644);
++MODULE_PARM_DESC(therm_level_cap, "Highest charging thermal level applied while battery is cool, -1 = off");
++
++module_param_cb(therm_cap_batt_temp, &therm_cap_param_ops, &therm_cap_batt_temp, 0644);
++MODULE_PARM_DESC(therm_cap_batt_temp, "Battery temperature (0.1 degC) at/above which the cap is ignored");
++
++static int smblib_effective_therm_level(struct smb_charger *chg)
++{
++	int level = chg->system_temp_level;
++	union power_supply_propval batt_temp = {0, };
++
++	if (therm_level_cap < 0 || level <= therm_level_cap)
++		return level;
++
++	if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_TEMP,
++					&batt_temp) < 0)
++		return level;
++
++	if (batt_temp.intval >= therm_cap_batt_temp)
++		return level;
++
++	return therm_level_cap;
++}
++
+ static int smblib_therm_charging(struct smb_charger *chg)
+ {
+ 	int thermal_icl_ua = 0;
++	int level;
+ 	int rc;
+ 
++	WRITE_ONCE(therm_cap_chg, chg);
++
+ 	if (chg->system_temp_level >= MAX_TEMP_LEVEL)
+ 		return 0;
+ 
++	level = smblib_effective_therm_level(chg);
++
+ 	switch (chg->usb_psy_desc.type) {
+ 	case POWER_SUPPLY_TYPE_USB_HVDCP:
+-		thermal_icl_ua = chg->thermal_mitigation_qc2[chg->system_temp_level];
++		thermal_icl_ua = chg->thermal_mitigation_qc2[level];
+ 		break;
+ 	case POWER_SUPPLY_TYPE_USB_HVDCP_3:
+ 		thermal_icl_ua =
+-			chg->thermal_mitigation_qc3[chg->system_temp_level];
++			chg->thermal_mitigation_qc3[level];
+ 		break;
+ 	case POWER_SUPPLY_TYPE_USB_PD:
+ 		if (chg->voltage_min_uv >= PD_MICRO_5V
+ 				&& chg->voltage_min_uv < PD_MICRO_5P9V)
+ 			thermal_icl_ua =
+-					chg->thermal_mitigation_pd_base[chg->system_temp_level];
++					chg->thermal_mitigation_pd_base[level];
+ 		else if (chg->voltage_min_uv >= PD_MICRO_5P9V
+ 					&& chg->voltage_min_uv < PD_MICRO_6P5V)
+ 			thermal_icl_ua =
+-					chg->thermal_mitigation_pd_base[chg->system_temp_level]
++					chg->thermal_mitigation_pd_base[level]
+ 						* PD_6P5V_PERCENT / 100;
+ 		else if (chg->voltage_min_uv >= PD_MICRO_6P5V
+ 					&& chg->voltage_min_uv < PD_MICRO_7P5V)
+ 			thermal_icl_ua =
+-					chg->thermal_mitigation_pd_base[chg->system_temp_level]
++					chg->thermal_mitigation_pd_base[level]
+ 						* PD_7P5V_PERCENT / 100;
+ 		else if (chg->voltage_min_uv >= PD_MICRO_7P5V
+ 					&& chg->voltage_min_uv <= PD_MICRO_8P5V)
+ 			thermal_icl_ua =
+-					chg->thermal_mitigation_pd_base[chg->system_temp_level]
++					chg->thermal_mitigation_pd_base[level]
+ 						* PD_8P5V_PERCENT / 100;
+ 		else if (chg->voltage_min_uv >= PD_MICRO_8P5V)
+ 			thermal_icl_ua =
+-					chg->thermal_mitigation_pd_base[chg->system_temp_level]
++					chg->thermal_mitigation_pd_base[level]
+ 						* PD_9V_PERCENT / 100;
+ 		else
+ 			thermal_icl_ua =
+-					chg->thermal_mitigation_pd_base[chg->system_temp_level];
++					chg->thermal_mitigation_pd_base[level];
+ 		break;
+ 	case POWER_SUPPLY_TYPE_USB_DCP:
+ 	default:
+-		thermal_icl_ua = chg->thermal_mitigation_dcp[chg->system_temp_level];
++		thermal_icl_ua = chg->thermal_mitigation_dcp[level];
+ 		break;
+ 	}
+ 
+-	if (chg->system_temp_level == 0) {
++	if (level == 0) {
+ 		/* if therm_lvl_sel is 0, clear thermal voter */
+ 		rc = vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER, false, 0);
+ 		if (rc < 0)
+ 			pr_err("Couldn't disable USB thermal ICL vote rc=%d\n",
+ 				rc);
+ 	} else {
+-		pr_info("thermal_icl_ua is %d, chg->system_temp_level: %d\n",
+-				thermal_icl_ua, chg->system_temp_level);
++		pr_info("thermal_icl_ua is %d, level: %d (requested %d)\n",
++				thermal_icl_ua, level, chg->system_temp_level);
+ 
+ 		rc = vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER, true,
+ 					thermal_icl_ua);
+diff --git a/include/uapi/linux/ntsync.h b/include/uapi/linux/ntsync.h
+new file mode 100644
+index 000000000..6d0679351
+--- /dev/null
++++ b/include/uapi/linux/ntsync.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Kernel support for NT synchronization primitive emulation
++ *
++ * Copyright (C) 2021-2022 Elizabeth Figura <zfigura@codeweavers.com>
++ */
++
++#ifndef __LINUX_NTSYNC_H
++#define __LINUX_NTSYNC_H
++
++#include <linux/types.h>
++
++struct ntsync_sem_args {
++	__u32 count;
++	__u32 max;
++};
++
++struct ntsync_mutex_args {
++	__u32 owner;
++	__u32 count;
++};
++
++struct ntsync_event_args {
++	__u32 manual;
++	__u32 signaled;
++};
++
++#define NTSYNC_WAIT_REALTIME	0x1
++
++struct ntsync_wait_args {
++	__u64 timeout;
++	__u64 objs;
++	__u32 count;
++	__u32 index;
++	__u32 flags;
++	__u32 owner;
++	__u32 alert;
++	__u32 pad;
++};
++
++#define NTSYNC_MAX_WAIT_COUNT 64
++
++#define NTSYNC_IOC_CREATE_SEM		_IOW ('N', 0x80, struct ntsync_sem_args)
++#define NTSYNC_IOC_WAIT_ANY		_IOWR('N', 0x82, struct ntsync_wait_args)
++#define NTSYNC_IOC_WAIT_ALL		_IOWR('N', 0x83, struct ntsync_wait_args)
++#define NTSYNC_IOC_CREATE_MUTEX		_IOW ('N', 0x84, struct ntsync_mutex_args)
++#define NTSYNC_IOC_CREATE_EVENT		_IOW ('N', 0x87, struct ntsync_event_args)
++
++#define NTSYNC_IOC_SEM_RELEASE		_IOWR('N', 0x81, __u32)
++#define NTSYNC_IOC_MUTEX_UNLOCK		_IOWR('N', 0x85, struct ntsync_mutex_args)
++#define NTSYNC_IOC_MUTEX_KILL		_IOW ('N', 0x86, __u32)
++#define NTSYNC_IOC_EVENT_SET		_IOR ('N', 0x88, __u32)
++#define NTSYNC_IOC_EVENT_RESET		_IOR ('N', 0x89, __u32)
++#define NTSYNC_IOC_EVENT_PULSE		_IOR ('N', 0x8a, __u32)
++#define NTSYNC_IOC_SEM_READ		_IOR ('N', 0x8b, struct ntsync_sem_args)
++#define NTSYNC_IOC_MUTEX_READ		_IOR ('N', 0x8c, struct ntsync_mutex_args)
++#define NTSYNC_IOC_EVENT_READ		_IOR ('N', 0x8d, struct ntsync_event_args)
++
++#endif
+diff --git a/kernel/power/Kconfig b/kernel/power/Kconfig
+index 22a1035b4..3fae4cea7 100644
+--- a/kernel/power/Kconfig
++++ b/kernel/power/Kconfig
+@@ -299,6 +299,17 @@ config PM_GENERIC_DOMAINS_OF
+ config CPU_PM
+ 	bool
+ 
++config BOEFFLA_WL_BLOCKER
++	bool "Boeffla generic wakelock blocker driver"
++	depends on PM_SLEEP
++	default n
++	help
++	  Allows blocking selected wakelocks by name at runtime via
++	  /sys/devices/virtual/misc/boeffla_wakelock_blocker/. The default
++	  block list is empty, so nothing is blocked until a list is written.
++
++	  If in doubt, say N.
++
+ config ENERGY_MODEL
+ 	bool "Energy Model for CPUs"
+ 	depends on SMP
+diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
+index 88bba79bd..6434283af 100644
+--- a/kernel/sched/Makefile
++++ b/kernel/sched/Makefile
+@@ -29,6 +29,7 @@ obj-$(CONFIG_SCHED_TUNE) += tune.o
+ obj-$(CONFIG_CGROUP_CPUACCT) += cpuacct.o
+ obj-$(CONFIG_CPU_FREQ) += cpufreq.o
+ obj-$(CONFIG_CPU_FREQ_GOV_SCHEDUTIL) += cpufreq_schedutil.o
++obj-$(CONFIG_CPU_FREQ_GOV_WALT) += cpufreq_walt.o
+ obj-$(CONFIG_MEMBARRIER) += membarrier.o
+ obj-$(CONFIG_CPU_ISOLATION) += isolation.o
+ obj-$(CONFIG_SCHED_CORE_CTL) += core_ctl.o
+diff --git a/kernel/sched/cpufreq_walt.c b/kernel/sched/cpufreq_walt.c
+new file mode 100644
+index 000000000..9540ce6ce
+--- /dev/null
++++ b/kernel/sched/cpufreq_walt.c
+@@ -0,0 +1,1606 @@
++/*
++ * CPUFreq governor "walt": a second, selectable copy of the WALT-aware
++ * schedutil used by this 4.19 CAF tree, with its own tunables.
++ * Based on kernel/sched/cpufreq_schedutil.c.  Default governor stays schedutil.
++ * The big-cluster RTG boost default (1363200) follows Chimera's cpufreq_walt.
++ */
++/*
++ * CPUFreq governor based on scheduler-provided CPU utilization data.
++ *
++ * Copyright (C) 2016, Intel Corporation
++ * Author: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++
++#include "sched.h"
++
++#include <linux/sched/cpufreq.h>
++#include <trace/events/power.h>
++#include <linux/sched/sysctl.h>
++
++struct waltgov_tunables {
++	struct gov_attr_set	attr_set;
++	unsigned int		up_rate_limit_us;
++	unsigned int		down_rate_limit_us;
++	unsigned int		hispeed_load;
++	unsigned int		hispeed_freq;
++	unsigned int		rtg_boost_freq;
++	unsigned int		hispeed_window_us;
++	unsigned int		hispeed_filter_shift;
++	bool			pl;
++};
++
++struct waltgov_policy {
++	struct cpufreq_policy	*policy;
++
++	u64 last_ws;
++	u64 curr_cycles;
++	u64 last_cyc_update_time;
++	unsigned long avg_cap;
++	struct waltgov_tunables	*tunables;
++	struct list_head	tunables_hook;
++	unsigned long hispeed_util;
++	unsigned long rtg_boost_util;
++	unsigned long max;
++
++	raw_spinlock_t		update_lock;	/* For shared policies */
++	u64			last_freq_update_time;
++	s64			min_rate_limit_ns;
++	s64			up_rate_delay_ns;
++	s64			down_rate_delay_ns;
++	unsigned int		next_freq;
++	unsigned int		cached_raw_freq;
++	unsigned int		prev_cached_raw_freq;
++
++	/* The next fields are only needed if fast switch cannot be used: */
++	struct			irq_work irq_work;
++	struct			kthread_work work;
++	struct			mutex work_lock;
++	struct			kthread_worker worker;
++	struct task_struct	*thread;
++	bool			work_in_progress;
++
++	bool			limits_changed;
++	bool			need_freq_update;
++};
++
++struct waltgov_cpu {
++	struct update_util_data	update_util;
++	struct waltgov_policy	*sg_policy;
++	unsigned int		cpu;
++
++	bool			iowait_boost_pending;
++	unsigned int		iowait_boost;
++	u64			last_update;
++
++	struct sched_walt_cpu_load walt_load;
++
++	unsigned long util;
++	unsigned int flags;
++
++	unsigned long		bw_dl;
++	unsigned long		min;
++	unsigned long		max;
++
++	/* Reflex: idle-time accounting for hispeed decisions */
++	u64			prev_idle_time;
++	u64			prev_wall_time;
++	unsigned int		busy_pct;
++	unsigned int		filtered_busy_pct;
++	bool			hispeed_active;
++	u64			hispeed_start_ns;
++	s32			log_hispeed;
++	unsigned int		hispeed_idle_windows;
++
++	/* The field below is for single-CPU policies only: */
++#ifdef CONFIG_NO_HZ_COMMON
++	unsigned long		saved_idle_calls;
++#endif
++};
++
++static DEFINE_PER_CPU(struct waltgov_cpu, waltgov_cpu);
++static unsigned int stale_ns;
++static DEFINE_PER_CPU(struct waltgov_tunables *, cached_tunables);
++
++/**************************************************************
++ * Minimal intfp log-domain helpers for hispeed decay.
++ * Specialized from intfp.h (v1.4) for u32 <-> log32fpmax_corr.
++ */
++#define WALTGOV_LOG_OFP		26
++#define WALTGOV_LOG_0		S32_MIN
++#define WALTGOV_LOG_DECAY_PER_MS	(-2097152)	/* log2(0.97857206) in Q5.26 */
++#define WALTGOV_LOG_DECAY_MAX_MS	320		/* 10 half-lives */
++
++static const u16 waltgov_enc_corr_lut[256] = {
++	    0,    89,   177,   264,   350,   436,   521,   606,   690,   773,   855,   937,  1018,  1098,  1178,  1257,
++	 1335,  1413,  1489,  1565,  1641,  1716,  1790,  1863,  1936,  2008,  2079,  2150,  2219,  2289,  2357,  2425,
++	 2492,  2558,  2624,  2689,  2753,  2817,  2880,  2942,  3004,  3065,  3125,  3184,  3243,  3301,  3358,  3415,
++	 3471,  3526,  3581,  3635,  3688,  3740,  3792,  3843,  3894,  3943,  3992,  4041,  4088,  4135,  4182,  4227,
++	 4272,  4316,  4360,  4402,  4444,  4486,  4526,  4566,  4606,  4644,  4682,  4719,  4756,  4792,  4827,  4861,
++	 4895,  4928,  4960,  4992,  5023,  5053,  5083,  5112,  5140,  5167,  5194,  5220,  5245,  5270,  5294,  5317,
++	 5340,  5362,  5383,  5404,  5423,  5443,  5461,  5479,  5496,  5512,  5528,  5543,  5557,  5570,  5583,  5596,
++	 5607,  5618,  5628,  5637,  5646,  5654,  5661,  5668,  5674,  5679,  5683,  5687,  5690,  5693,  5695,  5696,
++	 5696,  5696,  5695,  5693,  5690,  5687,  5683,  5679,  5674,  5668,  5661,  5654,  5646,  5637,  5628,  5618,
++	 5607,  5596,  5583,  5570,  5557,  5543,  5528,  5512,  5496,  5479,  5461,  5443,  5423,  5404,  5383,  5362,
++	 5340,  5317,  5294,  5270,  5245,  5220,  5194,  5167,  5140,  5112,  5083,  5053,  5023,  4992,  4960,  4928,
++	 4895,  4861,  4827,  4792,  4756,  4719,  4682,  4644,  4606,  4566,  4526,  4486,  4444,  4402,  4360,  4316,
++	 4272,  4227,  4182,  4135,  4088,  4041,  3992,  3943,  3894,  3843,  3792,  3740,  3688,  3635,  3581,  3526,
++	 3471,  3415,  3358,  3301,  3243,  3184,  3125,  3065,  3004,  2942,  2880,  2817,  2753,  2689,  2624,  2558,
++	 2492,  2425,  2357,  2289,  2219,  2150,  2079,  2008,  1936,  1863,  1790,  1716,  1641,  1565,  1489,  1413,
++	 1335,  1257,  1178,  1098,  1018,   937,   855,   773,   690,   606,   521,   436,   350,   264,   177,    89,
++};
++
++static const u16 waltgov_dec_corr_lut[256] = {
++	    0,    88,   175,   261,   346,   431,   516,   599,   682,   764,   846,   926,  1006,  1086,  1165,  1243,
++	 1320,  1397,  1473,  1548,  1622,  1696,  1770,  1842,  1914,  1985,  2056,  2125,  2194,  2263,  2331,  2398,
++	 2464,  2530,  2595,  2659,  2722,  2785,  2848,  2909,  2970,  3030,  3090,  3148,  3206,  3264,  3321,  3377,
++	 3432,  3487,  3541,  3594,  3646,  3698,  3750,  3800,  3850,  3899,  3948,  3995,  4042,  4089,  4135,  4180,
++	 4224,  4268,  4311,  4353,  4394,  4435,  4476,  4515,  4554,  4592,  4630,  4666,  4702,  4738,  4773,  4807,
++	 4840,  4873,  4905,  4936,  4966,  4996,  5026,  5054,  5082,  5109,  5136,  5161,  5186,  5211,  5235,  5258,
++	 5280,  5302,  5323,  5343,  5362,  5381,  5400,  5417,  5434,  5450,  5466,  5480,  5494,  5508,  5521,  5533,
++	 5544,  5555,  5565,  5574,  5582,  5590,  5598,  5604,  5610,  5615,  5620,  5623,  5626,  5629,  5631,  5632,
++	 5632,  5632,  5631,  5629,  5626,  5623,  5620,  5615,  5610,  5604,  5598,  5590,  5582,  5574,  5565,  5555,
++	 5544,  5533,  5521,  5508,  5494,  5480,  5466,  5450,  5434,  5417,  5400,  5381,  5362,  5343,  5323,  5302,
++	 5280,  5258,  5235,  5211,  5186,  5161,  5136,  5109,  5082,  5054,  5026,  4996,  4966,  4936,  4905,  4873,
++	 4840,  4807,  4773,  4738,  4702,  4666,  4630,  4592,  4554,  4515,  4476,  4435,  4394,  4353,  4311,  4268,
++	 4224,  4180,  4135,  4089,  4042,  3995,  3948,  3899,  3850,  3800,  3750,  3698,  3646,  3594,  3541,  3487,
++	 3432,  3377,  3321,  3264,  3206,  3148,  3090,  3030,  2970,  2909,  2848,  2785,  2722,  2659,  2595,  2530,
++	 2464,  2398,  2331,  2263,  2194,  2125,  2056,  1985,  1914,  1842,  1770,  1696,  1622,  1548,  1473,  1397,
++	 1320,  1243,  1165,  1086,  1006,   926,   846,   764,   682,   599,   516,   431,   346,   261,   175,    88,
++};
++
++static inline s32 waltgov_lin_to_log(u32 v)
++{
++	u8 clz;
++	u32 m, mf;
++	u8 idx;
++
++	if (!v)
++		return WALTGOV_LOG_0;
++
++	clz = __builtin_clz(v);
++	m = (v << clz) >> (32 - 1 - WALTGOV_LOG_OFP);
++	mf = m & ((1U << WALTGOV_LOG_OFP) - 1);
++	idx = (u8)(mf >> (WALTGOV_LOG_OFP - 8));
++	m += (u32)waltgov_enc_corr_lut[idx] << (WALTGOV_LOG_OFP - 16);
++
++	return (s32)(((u32)(30 - clz) << WALTGOV_LOG_OFP) + m);
++}
++
++static inline u32 waltgov_log_to_lin(s32 v)
++{
++	bool negative;
++	s32 e;
++	u32 m, norm, mh;
++	u8 idx;
++
++	if (v == WALTGOV_LOG_0)
++		return 0;
++
++	negative = v < 0;
++	if (negative)
++		v = -v;
++	e = v >> WALTGOV_LOG_OFP;
++	if (negative)
++		e = -e;
++
++	if (e < 0)
++		return 0;
++	if (e >= 32)
++		return U32_MAX;
++
++	m = v & ((1U << WALTGOV_LOG_OFP) - 1);
++	norm = (1U << 31) | (m << (31 - WALTGOV_LOG_OFP));
++	mh = m << (31 - WALTGOV_LOG_OFP);
++	idx = (u8)(mh >> (31 - 8));
++	norm -= (u32)waltgov_dec_corr_lut[idx] << (31 - 16);
++
++	return norm >> (31 - e);
++}
++
++
++/************************ Hispeed (idle-time accounting) ***********************/
++
++static void waltgov_update_busy_pct(struct waltgov_cpu *wg_cpu,
++				unsigned int window_us,
++				unsigned int filter_shift, u64 time,
++				unsigned long max_cap)
++{
++	u64 cur_idle, cur_wall;
++	unsigned int wall_delta, idle_delta;
++
++	cur_idle = get_cpu_idle_time(wg_cpu->cpu, &cur_wall, 1);
++	wall_delta = (unsigned int)(cur_wall - wg_cpu->prev_wall_time);
++
++	if (wall_delta >= window_us) {
++		wg_cpu->busy_pct = 0;
++		wg_cpu->hispeed_active = true;
++		wg_cpu->prev_idle_time = cur_idle;
++		wg_cpu->prev_wall_time = cur_wall;
++		return;
++	}
++
++	if (!wg_cpu->hispeed_active)
++		return;
++
++	wg_cpu->hispeed_active = false;
++
++	if (cur_idle > wg_cpu->prev_idle_time)
++		idle_delta = (unsigned int)(cur_idle - wg_cpu->prev_idle_time);
++	else
++		idle_delta = 0;
++
++	if (wall_delta > idle_delta)
++		wg_cpu->busy_pct = 100 * (wall_delta - idle_delta) / wall_delta;
++	else
++		wg_cpu->busy_pct = 0;
++
++	wg_cpu->prev_idle_time = cur_idle;
++	wg_cpu->prev_wall_time = cur_wall;
++
++	if (!filter_shift || wg_cpu->busy_pct >= wg_cpu->filtered_busy_pct) {
++		wg_cpu->filtered_busy_pct = wg_cpu->busy_pct;
++	} else {
++		unsigned int step =
++			(wg_cpu->filtered_busy_pct - wg_cpu->busy_pct)
++			>> filter_shift;
++		if (step)
++			wg_cpu->filtered_busy_pct -= step;
++		else
++			wg_cpu->filtered_busy_pct = wg_cpu->busy_pct;
++	}
++
++	if (wg_cpu->filtered_busy_pct > 0) {
++		wg_cpu->hispeed_idle_windows = 0;
++		if (!wg_cpu->hispeed_start_ns)
++			wg_cpu->hispeed_start_ns = time;
++		wg_cpu->log_hispeed = waltgov_lin_to_log(
++			max_cap * wg_cpu->filtered_busy_pct / 100);
++	} else {
++		wg_cpu->hispeed_idle_windows++;
++		if (wg_cpu->hispeed_idle_windows >= 2) {
++			wg_cpu->hispeed_start_ns = 0;
++			wg_cpu->filtered_busy_pct = 0;
++			wg_cpu->log_hispeed = WALTGOV_LOG_0;
++		}
++	}
++}
++
++static unsigned long waltgov_blend_util(struct waltgov_cpu *wg_cpu,
++				    unsigned long pelt_util,
++				    unsigned long max_cap,
++				    u64 time)
++{
++	unsigned long hispeed_util, hispeed_decayed;
++	unsigned int elapsed_ms;
++	s32 log_decayed;
++
++	if (!wg_cpu->filtered_busy_pct || !wg_cpu->hispeed_start_ns)
++		return pelt_util;
++
++	hispeed_util = max_cap * wg_cpu->filtered_busy_pct / 100;
++
++	if (hispeed_util <= pelt_util)
++		return pelt_util;
++
++	elapsed_ms = (unsigned int)((time - wg_cpu->hispeed_start_ns)
++				    / NSEC_PER_MSEC);
++	if (elapsed_ms >= WALTGOV_LOG_DECAY_MAX_MS)
++		return pelt_util;
++
++	log_decayed = wg_cpu->log_hispeed +
++		      (s32)elapsed_ms * WALTGOV_LOG_DECAY_PER_MS;
++	hispeed_decayed = waltgov_log_to_lin(log_decayed);
++
++	if (hispeed_decayed <= pelt_util)
++		return pelt_util;
++
++	return min(pelt_util + hispeed_decayed, hispeed_util);
++}
++
++/************************ Governor internals ***********************/
++
++static bool waltgov_should_update_freq(struct waltgov_policy *sg_policy, u64 time)
++{
++	s64 delta_ns;
++
++	/*
++	 * Since cpufreq_update_util() is called with rq->lock held for
++	 * the @target_cpu, our per-CPU data is fully serialized.
++	 *
++	 * However, drivers cannot in general deal with cross-CPU
++	 * requests, so while get_next_freq() will work, our
++	 * waltgov_update_commit() call may not for the fast switching platforms.
++	 *
++	 * Hence stop here for remote requests if they aren't supported
++	 * by the hardware, as calculating the frequency is pointless if
++	 * we cannot in fact act on it.
++	 *
++	 * This is needed on the slow switching platforms too to prevent CPUs
++	 * going offline from leaving stale IRQ work items behind.
++	 */
++	if (!cpufreq_this_cpu_can_update(sg_policy->policy))
++		return false;
++
++	if (unlikely(READ_ONCE(sg_policy->limits_changed))) {
++		WRITE_ONCE(sg_policy->limits_changed, false);
++		sg_policy->need_freq_update = true;
++
++		/*
++		 * The above limits_changed update must occur before the reads
++		 * of policy limits in cpufreq_driver_resolve_freq() or a policy
++		 * limits update might be missed, so use a memory barrier to
++		 * ensure it.
++		 *
++		 * This pairs with the write memory barrier in waltgov_limits().
++		 */
++		smp_mb();
++
++		return true;
++	}
++
++	/* No need to recalculate next freq for min_rate_limit_us
++	 * at least. However we might still decide to further rate
++	 * limit once frequency change direction is decided, according
++	 * to the separate rate limits.
++	 */
++
++	delta_ns = time - sg_policy->last_freq_update_time;
++	return delta_ns >= sg_policy->min_rate_limit_ns;
++}
++
++static inline bool use_pelt(void)
++{
++#ifdef CONFIG_SCHED_WALT
++	return false;
++#else
++	return true;
++#endif
++}
++
++static inline bool conservative_pl(void)
++{
++#ifdef CONFIG_SCHED_WALT
++	return sysctl_sched_conservative_pl;
++#else
++	return false;
++#endif
++}
++
++static bool waltgov_up_down_rate_limit(struct waltgov_policy *sg_policy, u64 time,
++				     unsigned int next_freq)
++{
++	s64 delta_ns;
++
++	delta_ns = time - sg_policy->last_freq_update_time;
++
++	if (next_freq > sg_policy->next_freq &&
++	    delta_ns < sg_policy->up_rate_delay_ns)
++			return true;
++
++	if (next_freq < sg_policy->next_freq &&
++	    delta_ns < sg_policy->down_rate_delay_ns)
++			return true;
++
++	return false;
++}
++
++static bool waltgov_update_next_freq(struct waltgov_policy *sg_policy, u64 time,
++				   unsigned int next_freq)
++{
++	if (sg_policy->next_freq == next_freq)
++		return false;
++
++	if (waltgov_up_down_rate_limit(sg_policy, time, next_freq)) {
++		/* Restore cached freq as next_freq is not changed */
++		sg_policy->cached_raw_freq = sg_policy->prev_cached_raw_freq;
++		return false;
++	}
++
++	sg_policy->next_freq = next_freq;
++	sg_policy->last_freq_update_time = time;
++
++	return true;
++}
++
++static unsigned long freq_to_util(struct waltgov_policy *sg_policy,
++				  unsigned int freq)
++{
++	return mult_frac(sg_policy->max, freq,
++			 sg_policy->policy->cpuinfo.max_freq);
++}
++
++#define KHZ 1000
++static void waltgov_track_cycles(struct waltgov_policy *sg_policy,
++				unsigned int prev_freq,
++				u64 upto)
++{
++	u64 delta_ns, cycles;
++	u64 next_ws = sg_policy->last_ws + sched_ravg_window;
++
++	if (use_pelt())
++		return;
++
++	upto = min(upto, next_ws);
++	/* Track cycles in current window */
++	delta_ns = upto - sg_policy->last_cyc_update_time;
++	delta_ns *= prev_freq;
++	do_div(delta_ns, (NSEC_PER_SEC / KHZ));
++	cycles = delta_ns;
++	sg_policy->curr_cycles += cycles;
++	sg_policy->last_cyc_update_time = upto;
++}
++
++static void waltgov_calc_avg_cap(struct waltgov_policy *sg_policy, u64 curr_ws,
++				unsigned int prev_freq)
++{
++	u64 last_ws = sg_policy->last_ws;
++	unsigned int avg_freq;
++
++	if (use_pelt())
++		return;
++
++	BUG_ON(curr_ws < last_ws);
++	if (curr_ws <= last_ws)
++		return;
++
++	/* If we skipped some windows */
++	if (curr_ws > (last_ws + sched_ravg_window)) {
++		avg_freq = prev_freq;
++		/* Reset tracking history */
++		sg_policy->last_cyc_update_time = curr_ws;
++	} else {
++		waltgov_track_cycles(sg_policy, prev_freq, curr_ws);
++		avg_freq = sg_policy->curr_cycles;
++		avg_freq /= sched_ravg_window / (NSEC_PER_SEC / KHZ);
++	}
++	sg_policy->avg_cap = freq_to_util(sg_policy, avg_freq);
++	sg_policy->curr_cycles = 0;
++	sg_policy->last_ws = curr_ws;
++}
++
++static void waltgov_fast_switch(struct waltgov_policy *sg_policy, u64 time,
++			      unsigned int next_freq)
++{
++	struct cpufreq_policy *policy = sg_policy->policy;
++	unsigned int cpu;
++
++	if (!waltgov_update_next_freq(sg_policy, time, next_freq))
++		return;
++
++	waltgov_track_cycles(sg_policy, sg_policy->policy->cur, time);
++	next_freq = cpufreq_driver_fast_switch(policy, next_freq);
++	if (!next_freq)
++		return;
++
++	policy->cur = next_freq;
++
++	if (trace_cpu_frequency_enabled()) {
++		for_each_cpu(cpu, policy->cpus)
++			trace_cpu_frequency(next_freq, cpu);
++	}
++}
++
++static void waltgov_deferred_update(struct waltgov_policy *sg_policy, u64 time,
++				  unsigned int next_freq)
++{
++	if (!waltgov_update_next_freq(sg_policy, time, next_freq))
++		return;
++
++	if (use_pelt())
++		sg_policy->work_in_progress = true;
++	irq_work_queue(&sg_policy->irq_work);
++}
++
++#define TARGET_LOAD 80
++/**
++ * get_next_freq - Compute a new frequency for a given cpufreq policy.
++ * @sg_policy: schedutil policy object to compute the new frequency for.
++ * @util: Current CPU utilization.
++ * @max: CPU capacity.
++ *
++ * If the utilization is frequency-invariant, choose the new frequency to be
++ * proportional to it, that is
++ *
++ * next_freq = C * max_freq * util / max
++ *
++ * Otherwise, approximate the would-be frequency-invariant utilization by
++ * util_raw * (curr_freq / max_freq) which leads to
++ *
++ * next_freq = C * curr_freq * util_raw / max
++ *
++ * Take C = 1.25 for the frequency tipping point at (util / max) = 0.8.
++ *
++ * The lowest driver-supported frequency which is equal or greater than the raw
++ * next_freq (as calculated above) is returned, subject to policy min/max and
++ * cpufreq driver limitations.
++ */
++static unsigned int get_next_freq(struct waltgov_policy *sg_policy,
++				  unsigned long util, unsigned long max)
++{
++	struct cpufreq_policy *policy = sg_policy->policy;
++	unsigned int freq = arch_scale_freq_invariant() ?
++				policy->cpuinfo.max_freq : policy->cur;
++
++	freq = map_util_freq(util, freq, max);
++	trace_sugov_next_freq(policy->cpu, util, max, freq);
++
++	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
++		return sg_policy->next_freq;
++
++	sg_policy->need_freq_update = false;
++	sg_policy->prev_cached_raw_freq = sg_policy->cached_raw_freq;
++	sg_policy->cached_raw_freq = freq;
++	return cpufreq_driver_resolve_freq(policy, freq);
++}
++
++#ifdef CONFIG_SCHED_WALT
++static unsigned long waltgov_get_util(struct waltgov_cpu *sg_cpu)
++{
++	struct rq *rq = cpu_rq(sg_cpu->cpu);
++	unsigned long max = arch_scale_cpu_capacity(NULL, sg_cpu->cpu);
++
++	sg_cpu->max = max;
++	sg_cpu->bw_dl = cpu_bw_dl(rq);
++
++	return stune_util(sg_cpu->cpu, 0, &sg_cpu->walt_load);
++}
++#else
++static unsigned long waltgov_get_util(struct waltgov_cpu *sg_cpu)
++{
++	struct rq *rq = cpu_rq(sg_cpu->cpu);
++
++	unsigned long util_cfs = cpu_util_cfs(rq);
++	unsigned long max = arch_scale_cpu_capacity(NULL, sg_cpu->cpu);
++
++	sg_cpu->max = max;
++	sg_cpu->bw_dl = cpu_bw_dl(rq);
++
++	return schedutil_cpu_util(sg_cpu->cpu, util_cfs, max,
++				  FREQUENCY_UTIL, NULL);
++}
++#endif
++
++/**
++ * waltgov_iowait_reset() - Reset the IO boost status of a CPU.
++ * @sg_cpu: the waltgov data for the CPU to boost
++ * @time: the update time from the caller
++ * @set_iowait_boost: true if an IO boost has been requested
++ *
++ * The IO wait boost of a task is disabled after a tick since the last update
++ * of a CPU. If a new IO wait boost is requested after more then a tick, then
++ * we enable the boost starting from the minimum frequency, which improves
++ * energy efficiency by ignoring sporadic wakeups from IO.
++ */
++static bool waltgov_iowait_reset(struct waltgov_cpu *sg_cpu, u64 time,
++			       bool set_iowait_boost)
++{
++	s64 delta_ns = time - sg_cpu->last_update;
++
++	/* Reset boost only if a tick has elapsed since last request */
++	if (delta_ns <= TICK_NSEC)
++		return false;
++
++	sg_cpu->iowait_boost = set_iowait_boost ? sg_cpu->min : 0;
++	sg_cpu->iowait_boost_pending = set_iowait_boost;
++
++	return true;
++}
++
++/**
++ * waltgov_iowait_boost() - Updates the IO boost status of a CPU.
++ * @sg_cpu: the waltgov data for the CPU to boost
++ * @time: the update time from the caller
++ * @flags: SCHED_CPUFREQ_IOWAIT if the task is waking up after an IO wait
++ *
++ * Each time a task wakes up after an IO operation, the CPU utilization can be
++ * boosted to a certain utilization which doubles at each "frequent and
++ * successive" wakeup from IO, ranging from the utilization of the minimum
++ * OPP to the utilization of the maximum OPP.
++ * To keep doubling, an IO boost has to be requested at least once per tick,
++ * otherwise we restart from the utilization of the minimum OPP.
++ */
++static void waltgov_iowait_boost(struct waltgov_cpu *sg_cpu, u64 time,
++			       unsigned int flags)
++{
++	bool set_iowait_boost = flags & SCHED_CPUFREQ_IOWAIT;
++
++	/* Reset boost if the CPU appears to have been idle enough */
++	if (sg_cpu->iowait_boost &&
++	    waltgov_iowait_reset(sg_cpu, time, set_iowait_boost))
++		return;
++
++	/* Boost only tasks waking up after IO */
++	if (!set_iowait_boost)
++		return;
++
++	/* Ensure boost doubles only one time at each request */
++	if (sg_cpu->iowait_boost_pending)
++		return;
++	sg_cpu->iowait_boost_pending = true;
++
++	/* Double the boost at each request */
++	if (sg_cpu->iowait_boost) {
++		sg_cpu->iowait_boost =
++			min_t(unsigned int, sg_cpu->iowait_boost << 1, SCHED_CAPACITY_SCALE);
++		return;
++	}
++
++	/* First wakeup after IO: start with minimum boost */
++	sg_cpu->iowait_boost = sg_cpu->min;
++}
++
++/**
++ * waltgov_iowait_apply() - Apply the IO boost to a CPU.
++ * @sg_cpu: the waltgov data for the cpu to boost
++ * @time: the update time from the caller
++ * @util: the utilization to (eventually) boost
++ * @max: the maximum value the utilization can be boosted to
++ *
++ * A CPU running a task which woken up after an IO operation can have its
++ * utilization boosted to speed up the completion of those IO operations.
++ * The IO boost value is increased each time a task wakes up from IO, in
++ * waltgov_iowait_apply(), and it's instead decreased by this function,
++ * each time an increase has not been requested (!iowait_boost_pending).
++ *
++ * A CPU which also appears to have been idle for at least one tick has also
++ * its IO boost utilization reset.
++ *
++ * This mechanism is designed to boost high frequently IO waiting tasks, while
++ * being more conservative on tasks which does sporadic IO operations.
++ */
++static unsigned long waltgov_iowait_apply(struct waltgov_cpu *sg_cpu, u64 time,
++					unsigned long util, unsigned long max)
++{
++	unsigned long boost;
++
++	/* No boost currently required */
++	if (!sg_cpu->iowait_boost)
++		return util;
++
++	/* Reset boost if the CPU appears to have been idle enough */
++	if (waltgov_iowait_reset(sg_cpu, time, false))
++		return util;
++
++	if (!sg_cpu->iowait_boost_pending) {
++		/*
++		 * No boost pending; reduce the boost value.
++		 */
++		sg_cpu->iowait_boost >>= 1;
++		if (sg_cpu->iowait_boost < sg_cpu->min) {
++			sg_cpu->iowait_boost = 0;
++			return util;
++		}
++	}
++
++	sg_cpu->iowait_boost_pending = false;
++
++	/*
++	 * @util is already in capacity scale; convert iowait_boost
++	 * into the same scale so we can compare.
++	 */
++	boost = (sg_cpu->iowait_boost * max) >> SCHED_CAPACITY_SHIFT;
++	return max(boost, util);
++}
++
++#ifdef CONFIG_NO_HZ_COMMON
++static bool waltgov_cpu_is_busy(struct waltgov_cpu *sg_cpu)
++{
++	unsigned long idle_calls = tick_nohz_get_idle_calls_cpu(sg_cpu->cpu);
++	bool ret = idle_calls == sg_cpu->saved_idle_calls;
++
++	sg_cpu->saved_idle_calls = idle_calls;
++	return ret;
++}
++#else
++static inline bool waltgov_cpu_is_busy(struct waltgov_cpu *sg_cpu) { return false; }
++#endif /* CONFIG_NO_HZ_COMMON */
++
++#define NL_RATIO 75
++#define DEFAULT_HISPEED_LOAD 90
++#define DEFAULT_CPU0_RTG_BOOST_FREQ 1000000
++#define DEFAULT_CPU4_RTG_BOOST_FREQ 1363200
++#define DEFAULT_CPU7_RTG_BOOST_FREQ 0
++static void waltgov_walt_adjust(struct waltgov_cpu *sg_cpu, unsigned long *util,
++			      unsigned long *max)
++{
++	struct waltgov_policy *sg_policy = sg_cpu->sg_policy;
++	bool is_migration = sg_cpu->flags & SCHED_CPUFREQ_INTERCLUSTER_MIG;
++	bool is_rtg_boost = sg_cpu->walt_load.rtgb_active;
++	unsigned long nl = sg_cpu->walt_load.nl;
++	unsigned long cpu_util = sg_cpu->util;
++	bool is_hiload;
++	unsigned long pl = sg_cpu->walt_load.pl;
++
++	if (use_pelt())
++		return;
++
++	if (is_rtg_boost)
++		*util = max(*util, sg_policy->rtg_boost_util);
++
++	is_hiload = (cpu_util >= mult_frac(sg_policy->avg_cap,
++					   sg_policy->tunables->hispeed_load,
++					   100));
++
++	if (is_hiload && !is_migration)
++		*util = max(*util, sg_policy->hispeed_util);
++
++	if (is_hiload && nl >= mult_frac(cpu_util, NL_RATIO, 100))
++		*util = *max;
++
++	if (sg_policy->tunables->pl) {
++		if (conservative_pl())
++			pl = mult_frac(pl, TARGET_LOAD, 100);
++		*util = max(*util, pl);
++	}
++}
++
++/*
++ * Make waltgov_should_update_freq() ignore the rate limit when DL
++ * has increased the utilization.
++ */
++static inline void ignore_dl_rate_limit(struct waltgov_cpu *sg_cpu, struct waltgov_policy *sg_policy)
++{
++	if (cpu_bw_dl(cpu_rq(sg_cpu->cpu)) > sg_cpu->bw_dl)
++		WRITE_ONCE(sg_policy->limits_changed, true);
++}
++
++static inline unsigned long target_util(struct waltgov_policy *sg_policy,
++				  unsigned int freq)
++{
++	unsigned long util;
++
++	util = freq_to_util(sg_policy, freq);
++	util = mult_frac(util, TARGET_LOAD, 100);
++	return util;
++}
++
++static void waltgov_update_single(struct update_util_data *hook, u64 time,
++				unsigned int flags)
++{
++	struct waltgov_cpu *sg_cpu = container_of(hook, struct waltgov_cpu, update_util);
++	struct waltgov_policy *sg_policy = sg_cpu->sg_policy;
++	unsigned long util, max, hs_util, boost_util;
++	unsigned int next_f;
++	bool busy;
++
++	if (!sg_policy->tunables->pl && flags & SCHED_CPUFREQ_PL)
++		return;
++
++	waltgov_iowait_boost(sg_cpu, time, flags);
++	sg_cpu->last_update = time;
++
++	ignore_dl_rate_limit(sg_cpu, sg_policy);
++
++	if (!waltgov_should_update_freq(sg_policy, time))
++		return;
++
++	/* Limits may have changed, don't skip frequency update */
++	busy = use_pelt() && !sg_policy->need_freq_update &&
++		waltgov_cpu_is_busy(sg_cpu);
++
++	sg_cpu->util = util = waltgov_get_util(sg_cpu);
++	max = sg_cpu->max;
++	sg_cpu->flags = flags;
++
++	if (sg_policy->max != max) {
++		sg_policy->max = max;
++		hs_util = target_util(sg_policy,
++				       sg_policy->tunables->hispeed_freq);
++		sg_policy->hispeed_util = hs_util;
++
++		boost_util = target_util(sg_policy,
++				    sg_policy->tunables->rtg_boost_freq);
++		sg_policy->rtg_boost_util = boost_util;
++	}
++
++	util = waltgov_iowait_apply(sg_cpu, time, util, max);
++	waltgov_calc_avg_cap(sg_policy, sg_cpu->walt_load.ws,
++			   sg_policy->policy->cur);
++
++	trace_sugov_util_update(sg_cpu->cpu, sg_cpu->util,
++				sg_policy->avg_cap, max, sg_cpu->walt_load.nl,
++				sg_cpu->walt_load.pl,
++				sg_cpu->walt_load.rtgb_active, flags);
++
++	waltgov_walt_adjust(sg_cpu, &util, &max);
++	/* Reflex: blend WALT util with busy% decay */
++	waltgov_update_busy_pct(sg_cpu, sg_policy->tunables->hispeed_window_us,
++				sg_policy->tunables->hispeed_filter_shift, time, max);
++	util = waltgov_blend_util(sg_cpu, util, max, time);
++	next_f = get_next_freq(sg_policy, util, max);
++	/*
++	 * Do not reduce the frequency if the CPU has not been idle
++	 * recently, as the reduction is likely to be premature then.
++	 */
++	if (busy && next_f < sg_policy->next_freq) {
++		next_f = sg_policy->next_freq;
++
++		/* Restore cached freq as next_freq has changed */
++		sg_policy->cached_raw_freq = sg_policy->prev_cached_raw_freq;
++	}
++
++	/*
++	 * This code runs under rq->lock for the target CPU, so it won't run
++	 * concurrently on two different CPUs for the same target and it is not
++	 * necessary to acquire the lock in the fast switch case.
++	 */
++	if (sg_policy->policy->fast_switch_enabled) {
++		waltgov_fast_switch(sg_policy, time, next_f);
++	} else {
++		raw_spin_lock(&sg_policy->update_lock);
++		waltgov_deferred_update(sg_policy, time, next_f);
++		raw_spin_unlock(&sg_policy->update_lock);
++	}
++}
++
++static unsigned int waltgov_next_freq_shared(struct waltgov_cpu *sg_cpu, u64 time)
++{
++	struct waltgov_policy *sg_policy = sg_cpu->sg_policy;
++	struct cpufreq_policy *policy = sg_policy->policy;
++	u64 last_freq_update_time = sg_policy->last_freq_update_time;
++	unsigned long util = 0, max = 1;
++	unsigned int j;
++
++	for_each_cpu(j, policy->cpus) {
++		struct waltgov_cpu *j_sg_cpu = &per_cpu(waltgov_cpu, j);
++		unsigned long j_util, j_max;
++		s64 delta_ns;
++
++		/*
++		 * If the CPU utilization was last updated before the previous
++		 * frequency update and the time elapsed between the last update
++		 * of the CPU utilization and the last frequency update is long
++		 * enough, don't take the CPU into account as it probably is
++		 * idle now (and clear iowait_boost for it).
++		 */
++		delta_ns = last_freq_update_time - j_sg_cpu->last_update;
++		if (delta_ns > stale_ns) {
++			waltgov_iowait_reset(j_sg_cpu, last_freq_update_time,
++					   false);
++			continue;
++		}
++
++		/*
++		 * If the util value for all CPUs in a policy is 0, just using >
++		 * will result in a max value of 1. WALT stats can later update
++		 * the aggregated util value, causing get_next_freq() to compute
++		 * freq = max_freq * 1.25 * (util / max) for nonzero util,
++		 * leading to spurious jumps to fmax.
++		 */
++		j_util = j_sg_cpu->util;
++		j_max = j_sg_cpu->max;
++		j_util = waltgov_iowait_apply(j_sg_cpu, time, j_util, j_max);
++
++		if (j_util * max >= j_max * util) {
++			util = j_util;
++			max = j_max;
++		}
++
++		waltgov_walt_adjust(j_sg_cpu, &util, &max);
++		/* Reflex: blend WALT util with busy% decay */
++		waltgov_update_busy_pct(j_sg_cpu, sg_policy->tunables->hispeed_window_us,
++					sg_policy->tunables->hispeed_filter_shift, time, max);
++		util = waltgov_blend_util(j_sg_cpu, util, max, time);
++	}
++
++	return get_next_freq(sg_policy, util, max);
++}
++
++static void
++waltgov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
++{
++	struct waltgov_cpu *sg_cpu = container_of(hook, struct waltgov_cpu, update_util);
++	struct waltgov_policy *sg_policy = sg_cpu->sg_policy;
++	unsigned long hs_util, boost_util;
++	unsigned int next_f;
++
++	if (!sg_policy->tunables->pl && flags & SCHED_CPUFREQ_PL)
++		return;
++
++	sg_cpu->util = waltgov_get_util(sg_cpu);
++	sg_cpu->flags = flags;
++	raw_spin_lock(&sg_policy->update_lock);
++
++	if (sg_policy->max != sg_cpu->max) {
++		sg_policy->max = sg_cpu->max;
++		hs_util = target_util(sg_policy,
++					sg_policy->tunables->hispeed_freq);
++		sg_policy->hispeed_util = hs_util;
++
++		boost_util = target_util(sg_policy,
++				    sg_policy->tunables->rtg_boost_freq);
++		sg_policy->rtg_boost_util = boost_util;
++	}
++
++	waltgov_iowait_boost(sg_cpu, time, flags);
++	sg_cpu->last_update = time;
++
++	waltgov_calc_avg_cap(sg_policy, sg_cpu->walt_load.ws,
++			   sg_policy->policy->cur);
++	ignore_dl_rate_limit(sg_cpu, sg_policy);
++
++	trace_sugov_util_update(sg_cpu->cpu, sg_cpu->util, sg_policy->avg_cap,
++				sg_cpu->max, sg_cpu->walt_load.nl,
++				sg_cpu->walt_load.pl,
++				sg_cpu->walt_load.rtgb_active, flags);
++
++	if (waltgov_should_update_freq(sg_policy, time) &&
++	    !(flags & SCHED_CPUFREQ_CONTINUE)) {
++		next_f = waltgov_next_freq_shared(sg_cpu, time);
++
++		if (sg_policy->policy->fast_switch_enabled)
++			waltgov_fast_switch(sg_policy, time, next_f);
++		else
++			waltgov_deferred_update(sg_policy, time, next_f);
++	}
++
++	raw_spin_unlock(&sg_policy->update_lock);
++}
++
++static void waltgov_work(struct kthread_work *work)
++{
++	struct waltgov_policy *sg_policy = container_of(work, struct waltgov_policy, work);
++	unsigned int freq;
++	unsigned long flags;
++
++	/*
++	 * Hold sg_policy->update_lock shortly to handle the case where:
++	 * incase sg_policy->next_freq is read here, and then updated by
++	 * waltgov_deferred_update() just before work_in_progress is set to false
++	 * here, we may miss queueing the new update.
++	 *
++	 * Note: If a work was queued after the update_lock is released,
++	 * waltgov_work() will just be called again by kthread_work code; and the
++	 * request will be proceed before the waltgov thread sleeps.
++	 */
++	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
++	freq = sg_policy->next_freq;
++	if (use_pelt())
++		sg_policy->work_in_progress = false;
++	waltgov_track_cycles(sg_policy, sg_policy->policy->cur,
++			   ktime_get_ns());
++	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
++
++	mutex_lock(&sg_policy->work_lock);
++	__cpufreq_driver_target(sg_policy->policy, freq, CPUFREQ_RELATION_L);
++	mutex_unlock(&sg_policy->work_lock);
++}
++
++static void waltgov_irq_work(struct irq_work *irq_work)
++{
++	struct waltgov_policy *sg_policy;
++
++	sg_policy = container_of(irq_work, struct waltgov_policy, irq_work);
++
++	kthread_queue_work(&sg_policy->worker, &sg_policy->work);
++}
++
++/************************** sysfs interface ************************/
++
++static struct waltgov_tunables *global_tunables;
++static DEFINE_MUTEX(global_tunables_lock);
++
++static inline struct waltgov_tunables *to_waltgov_tunables(struct gov_attr_set *attr_set)
++{
++	return container_of(attr_set, struct waltgov_tunables, attr_set);
++}
++
++static DEFINE_MUTEX(min_rate_lock);
++
++static void update_min_rate_limit_ns(struct waltgov_policy *sg_policy)
++{
++	mutex_lock(&min_rate_lock);
++	sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
++					   sg_policy->down_rate_delay_ns);
++	mutex_unlock(&min_rate_lock);
++}
++
++static ssize_t up_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++
++	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->up_rate_limit_us);
++}
++
++static ssize_t down_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++
++	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->down_rate_limit_us);
++}
++
++static ssize_t up_rate_limit_us_store(struct gov_attr_set *attr_set,
++				      const char *buf, size_t count)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++	struct waltgov_policy *sg_policy;
++	unsigned int rate_limit_us;
++
++	if (kstrtouint(buf, 10, &rate_limit_us))
++		return -EINVAL;
++
++	tunables->up_rate_limit_us = rate_limit_us;
++
++	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
++		sg_policy->up_rate_delay_ns = rate_limit_us * NSEC_PER_USEC;
++		update_min_rate_limit_ns(sg_policy);
++	}
++
++	return count;
++}
++
++static ssize_t down_rate_limit_us_store(struct gov_attr_set *attr_set,
++					const char *buf, size_t count)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++	struct waltgov_policy *sg_policy;
++	unsigned int rate_limit_us;
++
++	if (kstrtouint(buf, 10, &rate_limit_us))
++		return -EINVAL;
++
++	tunables->down_rate_limit_us = rate_limit_us;
++
++	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
++		sg_policy->down_rate_delay_ns = rate_limit_us * NSEC_PER_USEC;
++		update_min_rate_limit_ns(sg_policy);
++	}
++
++	return count;
++}
++
++static struct governor_attr up_rate_limit_us = __ATTR_RW(up_rate_limit_us);
++static struct governor_attr down_rate_limit_us = __ATTR_RW(down_rate_limit_us);
++
++static ssize_t hispeed_load_show(struct gov_attr_set *attr_set, char *buf)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++
++	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->hispeed_load);
++}
++
++static ssize_t hispeed_load_store(struct gov_attr_set *attr_set,
++				  const char *buf, size_t count)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++
++	if (kstrtouint(buf, 10, &tunables->hispeed_load))
++		return -EINVAL;
++
++	tunables->hispeed_load = min(100U, tunables->hispeed_load);
++
++	return count;
++}
++
++static ssize_t hispeed_freq_show(struct gov_attr_set *attr_set, char *buf)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++
++	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->hispeed_freq);
++}
++
++static ssize_t hispeed_freq_store(struct gov_attr_set *attr_set,
++					const char *buf, size_t count)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++	unsigned int val;
++	struct waltgov_policy *sg_policy;
++	unsigned long hs_util;
++	unsigned long flags;
++
++	if (kstrtouint(buf, 10, &val))
++		return -EINVAL;
++
++	tunables->hispeed_freq = val;
++	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
++		raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
++		hs_util = target_util(sg_policy,
++					sg_policy->tunables->hispeed_freq);
++		sg_policy->hispeed_util = hs_util;
++		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
++	}
++
++	return count;
++}
++
++static ssize_t rtg_boost_freq_show(struct gov_attr_set *attr_set, char *buf)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++
++	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->rtg_boost_freq);
++}
++
++static ssize_t rtg_boost_freq_store(struct gov_attr_set *attr_set,
++				    const char *buf, size_t count)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++	unsigned int val;
++	struct waltgov_policy *sg_policy;
++	unsigned long boost_util;
++	unsigned long flags;
++
++	if (kstrtouint(buf, 10, &val))
++		return -EINVAL;
++
++	tunables->rtg_boost_freq = val;
++	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
++		raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
++		boost_util = target_util(sg_policy,
++					  sg_policy->tunables->rtg_boost_freq);
++		sg_policy->rtg_boost_util = boost_util;
++		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
++	}
++
++	return count;
++}
++
++static ssize_t pl_show(struct gov_attr_set *attr_set, char *buf)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++
++	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->pl);
++}
++
++static ssize_t pl_store(struct gov_attr_set *attr_set, const char *buf,
++				   size_t count)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++
++	if (kstrtobool(buf, &tunables->pl))
++		return -EINVAL;
++
++	return count;
++}
++
++static ssize_t hispeed_window_us_show(struct gov_attr_set *attr_set, char *buf)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++
++	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->hispeed_window_us);
++}
++
++static ssize_t hispeed_window_us_store(struct gov_attr_set *attr_set,
++				       const char *buf, size_t count)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++	unsigned int val;
++
++	if (kstrtouint(buf, 10, &val))
++		return -EINVAL;
++
++	tunables->hispeed_window_us = val;
++	return count;
++}
++
++static ssize_t hispeed_filter_shift_show(struct gov_attr_set *attr_set, char *buf)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++
++	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->hispeed_filter_shift);
++}
++
++static ssize_t hispeed_filter_shift_store(struct gov_attr_set *attr_set,
++					  const char *buf, size_t count)
++{
++	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
++	unsigned int val;
++
++	if (kstrtouint(buf, 10, &val))
++		return -EINVAL;
++
++	tunables->hispeed_filter_shift = min(val, 16U);
++	return count;
++}
++
++static struct governor_attr hispeed_load = __ATTR_RW(hispeed_load);
++static struct governor_attr hispeed_window_us = __ATTR_RW(hispeed_window_us);
++static struct governor_attr hispeed_filter_shift = __ATTR_RW(hispeed_filter_shift);
++static struct governor_attr hispeed_freq = __ATTR_RW(hispeed_freq);
++static struct governor_attr rtg_boost_freq = __ATTR_RW(rtg_boost_freq);
++static struct governor_attr pl = __ATTR_RW(pl);
++
++static struct attribute *waltgov_attributes[] = {
++	&up_rate_limit_us.attr,
++	&down_rate_limit_us.attr,
++	&hispeed_load.attr,
++	&hispeed_freq.attr,
++	&rtg_boost_freq.attr,
++	&hispeed_window_us.attr,
++	&hispeed_filter_shift.attr,
++	&pl.attr,
++	NULL
++};
++
++static void waltgov_tunables_free(struct kobject *kobj)
++{
++	struct gov_attr_set *attr_set = container_of(kobj, struct gov_attr_set, kobj);
++
++	kfree(to_waltgov_tunables(attr_set));
++}
++
++static struct kobj_type waltgov_tunables_ktype = {
++	.default_attrs = waltgov_attributes,
++	.sysfs_ops = &governor_sysfs_ops,
++	.release = &waltgov_tunables_free,
++};
++
++/********************** cpufreq governor interface *********************/
++
++static struct cpufreq_governor walt_gov;
++
++static struct waltgov_policy *waltgov_policy_alloc(struct cpufreq_policy *policy)
++{
++	struct waltgov_policy *sg_policy;
++
++	sg_policy = kzalloc(sizeof(*sg_policy), GFP_KERNEL);
++	if (!sg_policy)
++		return NULL;
++
++	sg_policy->policy = policy;
++	raw_spin_lock_init(&sg_policy->update_lock);
++	return sg_policy;
++}
++
++static void waltgov_policy_free(struct waltgov_policy *sg_policy)
++{
++	kfree(sg_policy);
++}
++
++static int waltgov_kthread_create(struct waltgov_policy *sg_policy)
++{
++	struct task_struct *thread;
++	struct sched_param param = { .sched_priority = MAX_USER_RT_PRIO / 2 };
++	struct cpufreq_policy *policy = sg_policy->policy;
++	int ret;
++
++	/* kthread only required for slow path */
++	if (policy->fast_switch_enabled)
++		return 0;
++
++	kthread_init_work(&sg_policy->work, waltgov_work);
++	kthread_init_worker(&sg_policy->worker);
++	thread = kthread_create(kthread_worker_fn, &sg_policy->worker,
++				"waltgov:%d",
++				cpumask_first(policy->related_cpus));
++	if (IS_ERR(thread)) {
++		pr_err("failed to create waltgov thread: %ld\n", PTR_ERR(thread));
++		return PTR_ERR(thread);
++	}
++
++	ret = sched_setscheduler_nocheck(thread, SCHED_FIFO, &param);
++	if (ret) {
++		kthread_stop(thread);
++		pr_warn("%s: failed to set SCHED_FIFO\n", __func__);
++		return ret;
++	}
++
++	sg_policy->thread = thread;
++	kthread_bind_mask(thread, policy->related_cpus);
++	init_irq_work(&sg_policy->irq_work, waltgov_irq_work);
++	mutex_init(&sg_policy->work_lock);
++
++	wake_up_process(thread);
++
++	return 0;
++}
++
++static void waltgov_kthread_stop(struct waltgov_policy *sg_policy)
++{
++	/* kthread only required for slow path */
++	if (sg_policy->policy->fast_switch_enabled)
++		return;
++
++	kthread_flush_worker(&sg_policy->worker);
++	kthread_stop(sg_policy->thread);
++	mutex_destroy(&sg_policy->work_lock);
++}
++
++static struct waltgov_tunables *waltgov_tunables_alloc(struct waltgov_policy *sg_policy)
++{
++	struct waltgov_tunables *tunables;
++
++	tunables = kzalloc(sizeof(*tunables), GFP_KERNEL);
++	if (tunables) {
++		gov_attr_set_init(&tunables->attr_set, &sg_policy->tunables_hook);
++		if (!have_governor_per_policy())
++			global_tunables = tunables;
++	}
++	return tunables;
++}
++
++static void waltgov_tunables_save(struct cpufreq_policy *policy,
++		struct waltgov_tunables *tunables)
++{
++	int cpu;
++	struct waltgov_tunables *cached = per_cpu(cached_tunables, policy->cpu);
++
++	if (!have_governor_per_policy())
++		return;
++
++	if (!cached) {
++		cached = kzalloc(sizeof(*tunables), GFP_KERNEL);
++		if (!cached)
++			return;
++
++		for_each_cpu(cpu, policy->related_cpus)
++			per_cpu(cached_tunables, cpu) = cached;
++	}
++
++	cached->pl = tunables->pl;
++	cached->hispeed_load = tunables->hispeed_load;
++	cached->rtg_boost_freq = tunables->rtg_boost_freq;
++	cached->hispeed_freq = tunables->hispeed_freq;
++	cached->hispeed_window_us = tunables->hispeed_window_us;
++	cached->hispeed_filter_shift = tunables->hispeed_filter_shift;
++	cached->up_rate_limit_us = tunables->up_rate_limit_us;
++	cached->down_rate_limit_us = tunables->down_rate_limit_us;
++}
++
++static void waltgov_clear_global_tunables(void)
++{
++	if (!have_governor_per_policy())
++		global_tunables = NULL;
++}
++
++static void waltgov_tunables_restore(struct cpufreq_policy *policy)
++{
++	struct waltgov_policy *sg_policy = policy->governor_data;
++	struct waltgov_tunables *tunables = sg_policy->tunables;
++	struct waltgov_tunables *cached = per_cpu(cached_tunables, policy->cpu);
++
++	if (!cached)
++		return;
++
++	tunables->pl = cached->pl;
++	tunables->hispeed_load = cached->hispeed_load;
++	tunables->rtg_boost_freq = cached->rtg_boost_freq;
++	tunables->hispeed_freq = cached->hispeed_freq;
++	tunables->hispeed_window_us = cached->hispeed_window_us;
++	tunables->hispeed_filter_shift = cached->hispeed_filter_shift;
++	tunables->up_rate_limit_us = cached->up_rate_limit_us;
++	tunables->down_rate_limit_us = cached->down_rate_limit_us;
++}
++
++static int waltgov_init(struct cpufreq_policy *policy)
++{
++	struct waltgov_policy *sg_policy;
++	struct waltgov_tunables *tunables;
++	unsigned long util;
++	int ret = 0;
++
++	/* State should be equivalent to EXIT */
++	if (policy->governor_data)
++		return -EBUSY;
++
++	cpufreq_enable_fast_switch(policy);
++
++	sg_policy = waltgov_policy_alloc(policy);
++	if (!sg_policy) {
++		ret = -ENOMEM;
++		goto disable_fast_switch;
++	}
++
++	ret = waltgov_kthread_create(sg_policy);
++	if (ret)
++		goto free_sg_policy;
++
++	mutex_lock(&global_tunables_lock);
++
++	if (global_tunables) {
++		if (WARN_ON(have_governor_per_policy())) {
++			ret = -EINVAL;
++			goto stop_kthread;
++		}
++		policy->governor_data = sg_policy;
++		sg_policy->tunables = global_tunables;
++
++		gov_attr_set_get(&global_tunables->attr_set, &sg_policy->tunables_hook);
++		goto out;
++	}
++
++	tunables = waltgov_tunables_alloc(sg_policy);
++	if (!tunables) {
++		ret = -ENOMEM;
++		goto stop_kthread;
++	}
++
++	tunables->up_rate_limit_us = cpufreq_policy_transition_delay_us(policy);
++	tunables->down_rate_limit_us = cpufreq_policy_transition_delay_us(policy);
++	tunables->hispeed_load = DEFAULT_HISPEED_LOAD;
++	tunables->hispeed_freq = 0;
++	tunables->hispeed_window_us = 4000;
++	tunables->hispeed_filter_shift = 1;
++
++	switch (policy->cpu) {
++	default:
++	case 0:
++		tunables->rtg_boost_freq = DEFAULT_CPU0_RTG_BOOST_FREQ;
++		break;
++	case 4:
++		tunables->rtg_boost_freq = DEFAULT_CPU4_RTG_BOOST_FREQ;
++		break;
++	case 7:
++		tunables->rtg_boost_freq = DEFAULT_CPU7_RTG_BOOST_FREQ;
++		break;
++	}
++
++	policy->governor_data = sg_policy;
++	sg_policy->tunables = tunables;
++
++	util = target_util(sg_policy, sg_policy->tunables->rtg_boost_freq);
++	sg_policy->rtg_boost_util = util;
++
++	stale_ns = sched_ravg_window + (sched_ravg_window >> 3);
++
++	waltgov_tunables_restore(policy);
++
++	ret = kobject_init_and_add(&tunables->attr_set.kobj, &waltgov_tunables_ktype,
++				   get_governor_parent_kobj(policy), "%s",
++				   walt_gov.name);
++	if (ret)
++		goto fail;
++
++out:
++	mutex_unlock(&global_tunables_lock);
++	return 0;
++
++fail:
++	kobject_put(&tunables->attr_set.kobj);
++	policy->governor_data = NULL;
++	waltgov_clear_global_tunables();
++
++stop_kthread:
++	waltgov_kthread_stop(sg_policy);
++	mutex_unlock(&global_tunables_lock);
++
++free_sg_policy:
++	waltgov_policy_free(sg_policy);
++
++disable_fast_switch:
++	cpufreq_disable_fast_switch(policy);
++
++	pr_err("initialization failed (error %d)\n", ret);
++	return ret;
++}
++
++static void waltgov_exit(struct cpufreq_policy *policy)
++{
++	struct waltgov_policy *sg_policy = policy->governor_data;
++	struct waltgov_tunables *tunables = sg_policy->tunables;
++	unsigned int count;
++
++	mutex_lock(&global_tunables_lock);
++
++	count = gov_attr_set_put(&tunables->attr_set, &sg_policy->tunables_hook);
++	policy->governor_data = NULL;
++	if (!count) {
++		waltgov_tunables_save(policy, tunables);
++		waltgov_clear_global_tunables();
++	}
++
++	mutex_unlock(&global_tunables_lock);
++
++	waltgov_kthread_stop(sg_policy);
++	waltgov_policy_free(sg_policy);
++	cpufreq_disable_fast_switch(policy);
++}
++
++static int waltgov_start(struct cpufreq_policy *policy)
++{
++	struct waltgov_policy *sg_policy = policy->governor_data;
++	unsigned int cpu;
++
++	sg_policy->up_rate_delay_ns =
++		sg_policy->tunables->up_rate_limit_us * NSEC_PER_USEC;
++	sg_policy->down_rate_delay_ns =
++		sg_policy->tunables->down_rate_limit_us * NSEC_PER_USEC;
++	update_min_rate_limit_ns(sg_policy);
++	sg_policy->last_freq_update_time	= 0;
++	sg_policy->next_freq			= 0;
++	sg_policy->work_in_progress		= false;
++	sg_policy->limits_changed		= false;
++	sg_policy->need_freq_update		= false;
++	sg_policy->cached_raw_freq		= 0;
++	sg_policy->prev_cached_raw_freq		= 0;
++
++	for_each_cpu(cpu, policy->cpus) {
++		struct waltgov_cpu *sg_cpu = &per_cpu(waltgov_cpu, cpu);
++
++		memset(sg_cpu, 0, sizeof(*sg_cpu));
++		sg_cpu->cpu			= cpu;
++		sg_cpu->sg_policy		= sg_policy;
++		sg_cpu->min			=
++			(SCHED_CAPACITY_SCALE * policy->cpuinfo.min_freq) /
++			policy->cpuinfo.max_freq;
++	}
++
++	for_each_cpu(cpu, policy->cpus) {
++		struct waltgov_cpu *sg_cpu = &per_cpu(waltgov_cpu, cpu);
++
++		cpufreq_add_update_util_hook(cpu, &sg_cpu->update_util,
++					     policy_is_shared(policy) ?
++							waltgov_update_shared :
++							waltgov_update_single);
++	}
++	return 0;
++}
++
++static void waltgov_stop(struct cpufreq_policy *policy)
++{
++	struct waltgov_policy *sg_policy = policy->governor_data;
++	unsigned int cpu;
++
++	for_each_cpu(cpu, policy->cpus)
++		cpufreq_remove_update_util_hook(cpu);
++
++	synchronize_sched();
++
++	if (!policy->fast_switch_enabled) {
++		irq_work_sync(&sg_policy->irq_work);
++		kthread_cancel_work_sync(&sg_policy->work);
++	}
++}
++
++static void waltgov_limits(struct cpufreq_policy *policy)
++{
++	struct waltgov_policy *sg_policy = policy->governor_data;
++	unsigned long flags, now;
++	unsigned int freq;
++
++	if (!policy->fast_switch_enabled) {
++		mutex_lock(&sg_policy->work_lock);
++		raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
++		waltgov_track_cycles(sg_policy, sg_policy->policy->cur,
++				   ktime_get_ns());
++		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
++		cpufreq_policy_apply_limits(policy);
++		mutex_unlock(&sg_policy->work_lock);
++	} else {
++		raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
++		freq = policy->cur;
++		now = ktime_get_ns();
++
++		/*
++		 * cpufreq_driver_resolve_freq() has a clamp, so we do not need
++		 * to do any sort of additional validation here.
++		 */
++		freq = cpufreq_driver_resolve_freq(policy, freq);
++		sg_policy->cached_raw_freq = freq;
++		waltgov_fast_switch(sg_policy, now, freq);
++		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
++	}
++
++	/*
++	 * The limits_changed update below must take place before the updates
++	 * of policy limits in cpufreq_set_policy() or a policy limits update
++	 * might be missed, so use a memory barrier to ensure it.
++	 *
++	 * This pairs with the memory barrier in waltgov_should_update_freq().
++	 */
++	smp_wmb();
++
++	WRITE_ONCE(sg_policy->limits_changed, true);
++}
++
++static struct cpufreq_governor walt_gov = {
++	.name			= "walt",
++	.owner			= THIS_MODULE,
++	.dynamic_switching	= true,
++	.init			= waltgov_init,
++	.exit			= waltgov_exit,
++	.start			= waltgov_start,
++	.stop			= waltgov_stop,
++	.limits			= waltgov_limits,
++};
++
++static int __init waltgov_register(void)
++{
++	return cpufreq_register_governor(&walt_gov);
++}
++fs_initcall(waltgov_register);
